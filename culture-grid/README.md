@@ -1,0 +1,27 @@
+# Culture Energy Grid (Standalone NoGraphicsAPI Visualization)
+
+An Iain M. Banks *Culture*-inspired standalone visualization — completely separate from the wormhole/hyperspace app (zero radial blur, zero tunnel rotation, zero literal square grid lines).
+
+- **Above:** infinite overhead Realspace ceiling — sparse 2D star sheet by default, or press **`M`** for the 3-layer staggered-depth 3D Parallax Slab.
+- **Below:** vast, glittering emerald Energy Grid ocean seen from a great height, receding into pitch black.
+
+## Build & Run
+
+```bash
+cd /home/marcupsher/Projects/nographics-lab/culture-grid
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/culture_grid
+```
+
+## Controls
+
+| Input | Action |
+| --- | --- |
+| **Left-drag / WASD / Arrows** | Look around freely |
+| **Scroll / `+` / `-`** | Zoom FOV (`20°` – `110°`, default `90°`) |
+| **`[` / `]`** | Decrease / increase cruise speed (`80` – `1400`, default `440`) |
+| **`M`** | Toggle sky mode (`2D Realspace Sheet` / `3D Parallax Slab`) |
+| **F / F11** | Toggle fullscreen |
+| **R** | Reset view, FOV (`90°`), and speed (`440`) |
+| **Esc** | Quit |

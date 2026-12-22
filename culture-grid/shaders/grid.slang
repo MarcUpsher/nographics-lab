@@ -1,0 +1,308 @@
+// Standalone Iain M. Banks Culture Energy Grid shader:
+//   Above horizon: infinite pitch-black cosmic vault + whisper-subtle Milky Way
+//   Below horizon: endless organic emerald-green energy sea with billions of lapping white wave crests
+//   Zero literal square grid lines, zero radial blue blur, zero tunnel rotation.
+
+#include <NoGraphicsAPI/shader.slang>
+#include "grid_shared.h"
+
+GPU_ROOT(GridRoot, root);
+
+struct GridVertexOut
+{
+    float4 position : SV_Position;
+    float2 ndc      : TEXCOORD0;
+};
+
+[shader("vertex")]
+GridVertexOut vertexMain(uint vertex_id : SV_VertexID)
+{
+    float2 pos = float2(
+        (vertex_id == 1) ? 3.0f : -1.0f,
+        (vertex_id == 2) ? 3.0f : -1.0f
+    );
+    GridVertexOut out;
+    out.position = float4(pos, 0.0f, 1.0f);
+    out.ndc = pos;
+    return out;
+}
+
+float hash31(float3 p)
+{
+    p = frac(p * 0.1031f);
+    p += dot(p, p.yzx + 33.33f);
+    return frac((p.x + p.y) * p.z);
+}
+
+float noise3(float3 p)
+{
+    float3 i = floor(p);
+    float3 f = frac(p);
+    f = f * f * (3.0f - 2.0f * f);
+
+    float n000 = hash31(i + float3(0, 0, 0));
+    float n100 = hash31(i + float3(1, 0, 0));
+    float n010 = hash31(i + float3(0, 1, 0));
+    float n110 = hash31(i + float3(1, 1, 0));
+    float n001 = hash31(i + float3(0, 0, 1));
+    float n101 = hash31(i + float3(1, 0, 1));
+    float n011 = hash31(i + float3(0, 1, 1));
+    float n111 = hash31(i + float3(1, 1, 1));
+
+    float nx00 = lerp(n000, n100, f.x);
+    float nx10 = lerp(n010, n110, f.x);
+    float nx01 = lerp(n001, n101, f.x);
+    float nx11 = lerp(n011, n111, f.x);
+
+    float nxy0 = lerp(nx00, nx10, f.y);
+    float nxy1 = lerp(nx01, nx11, f.y);
+    return lerp(nxy0, nxy1, f.z);
+}
+
+float fbm3(float3 p)
+{
+    float value = 0.0f;
+    float amp = 0.5f;
+    for (int i = 0; i < 3; ++i)
+    {
+        value += amp * noise3(p);
+        p = p * 2.07f + float3(17.1f, 31.7f, 11.3f);
+        amp *= 0.5f;
+    }
+    return value;
+}
+
+// Alias-free, sparse 2D star plane layer for the infinite overhead Realspace ceiling.
+float3 eval_star_plane_layer(float2 xz, float cell_size, float px_x, float px_z, float2 fwd_2d, float2 right_2d, float seed, float bright_scale, float density)
+{
+    // Filter against the true foreshortened depth footprint so stars never compress into moiré near the horizon.
+    float alias_fade = smoothstep(px_z * 1.4f, px_z * 4.2f, cell_size);
+    if (alias_fade <= 0.001f)
+        return float3(0.0f, 0.0f, 0.0f);
+
+    float2 p = xz / cell_size;
+    float2 cell = floor(p);
+    float2 f = frac(p);
+
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    // Check 2x2 nearest neighbor cells around the closest corner to avoid border clipping.
+    float ox_start = (f.x < 0.5f) ? -1.0f : 0.0f;
+    float oy_start = (f.y < 0.5f) ? -1.0f : 0.0f;
+    for (int j = 0; j < 2; ++j)
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            float2 c = cell + float2(ox_start + float(i), oy_start + float(j));
+            float h3 = hash31(float3(c, seed + 53.1f));
+            if (h3 < (1.0f - density))
+                continue;
+
+            float h1 = hash31(float3(c, seed + 11.7f));
+            float h2 = hash31(float3(c, seed + 29.3f));
+            float h4 = hash31(float3(c, seed + 79.9f));
+
+            // Keep stars well inside their cell so they stay crisp.
+            float2 star_pos = c + float2(0.16f + h1 * 0.68f, 0.16f + h2 * 0.68f);
+            float2 delta = (p - star_pos) * cell_size;
+            float2 d_px_v = float2(dot(delta, right_2d) / max(px_x, 1e-4f),
+                                   dot(delta, fwd_2d)   / max(px_z, 1e-4f));
+            float d_px = length(d_px_v);
+
+            // Power-law brightness: most are tiny cold pinpoints, rare ones shine bright.
+            float b_norm = (h3 - (1.0f - density)) / max(density, 1e-4f);
+            float b = (0.16f + pow(b_norm, 4.2f) * 3.8f) * bright_scale;
+            float core = exp(-d_px * d_px * 3.2f);
+            float halo = exp(-d_px * 0.65f) * 0.14f * smoothstep(1.2f, 3.8f, b);
+
+            // Restrained cold spectral tint (white, icy blue-white, pale gold, soft amber).
+            float3 col = float3(0.95f, 0.97f, 1.00f);
+            if (h4 < 0.28f)      col = float3(0.68f, 0.82f, 1.00f);
+            else if (h4 > 0.82f) col = float3(1.00f, 0.88f, 0.72f);
+
+            float intensity = b * (core + halo) * alias_fade;
+            float white_mix = saturate((intensity - 0.85f) * 0.35f);
+            sum += lerp(col, float3(1.0f, 1.0f, 1.0f), white_mix) * intensity;
+        }
+    }
+    return sum;
+}
+
+// Staggered-height star slab layer so overhead stars drift with true 3D depth parallax.
+float3 eval_star_slab_layer(float3 ray, float travel_z, float altitude, float plane_y,
+                            float pixel_angle, float2 fwd_2d, float2 right_2d,
+                            float cell_size, float seed, float bright_scale, float density,
+                            float haze_k)
+{
+    float sky_h = plane_y - altitude;
+    float t_sky = sky_h / ray.y;
+    float2 sky_xz = float2(ray.x * t_sky, travel_z + ray.z * t_sky);
+    float px_x = t_sky * pixel_angle;
+    float px_z = px_x / max(ray.y, 0.015f);
+    float3 s = eval_star_plane_layer(sky_xz, cell_size, px_x, px_z, fwd_2d, right_2d, seed, bright_scale, density);
+    return s * exp(-t_sky * haze_k);
+}
+
+// Alias-free, sparse, soft optical glitter across the vast ocean below (zero pixellation, zero moiré).
+float eval_ocean_glitter(float2 xz, float t, float cell_size, float px_x, float px_z, float2 fwd_2d, float2 right_2d, float seed)
+{
+    float alias_fade = smoothstep(px_z * 1.1f, px_z * 3.0f, cell_size);
+    if (alias_fade <= 0.001f)
+        return 0.0f;
+
+    float2 p = xz / cell_size;
+    float2 cell = floor(p);
+    float2 f = frac(p);
+
+    float sum = 0.0f;
+    float ox_start = (f.x < 0.5f) ? -1.0f : 0.0f;
+    float oy_start = (f.y < 0.5f) ? -1.0f : 0.0f;
+    for (int j = 0; j < 2; ++j)
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            float2 c = cell + float2(ox_start + float(i), oy_start + float(j));
+            float h3 = hash31(float3(c, seed + 61.3f));
+            if (h3 < 0.25f)
+                continue;
+
+            float h1 = hash31(float3(c, seed + 13.1f));
+            float h2 = hash31(float3(c, seed + 37.9f));
+            float h4 = hash31(float3(c, seed + 97.7f));
+
+            float2 glint_pos = c + float2(0.14f + h1 * 0.72f, 0.14f + h2 * 0.72f);
+            float2 delta = (p - glint_pos) * cell_size;
+            float2 d_px = float2(dot(delta, right_2d) / max(px_x, 1e-4f),
+                                 dot(delta, fwd_2d)   / max(px_z, 1e-4f));
+            // Crisp jewel-like optical sparkle so glints stay bright without sub-pixel static.
+            float r2 = (d_px.x * 0.60f) * (d_px.x * 0.60f) + (d_px.y * 0.90f) * (d_px.y * 0.90f);
+            float dot_spot = exp(-r2 * 1.65f);
+
+            float flash = pow(0.5f + 0.5f * sin(t * (1.8f + h4 * 3.2f) + h3 * 6.283185f), 3.0f);
+            float peak = 0.40f + pow((h3 - 0.25f) / 0.75f, 2.0f) * 1.85f;
+            sum += dot_spot * flash * peak;
+        }
+    }
+    return sum * alias_fade;
+}
+
+[shader("fragment")]
+float4 fragmentMain(GridVertexOut input) : SV_Target0
+{
+    float aspect = root.cam_right.w;
+    float rx = input.ndc.x * root.tan_half_fov * aspect;
+    float ry = -input.ndc.y * root.tan_half_fov;
+    float3 ray = normalize(root.cam_forward.xyz + root.cam_right.xyz * rx + root.cam_up.xyz * ry);
+
+    float travel_z = root.sim_params.x;
+    float t        = root.sim_params.y;
+    float altitude = root.sim_params.z;
+    float fade     = root.sim_params.w;
+
+    float pixel_angle = (2.0f * root.tan_half_fov) / max(root.cam_forward.w, 1.0f);
+    float r_horiz = length(ray.xz);
+    float2 fwd_2d = (r_horiz > 1e-4f) ? (ray.xz / r_horiz) : float2(0.0f, 1.0f);
+    float2 right_2d = float2(-fwd_2d.y, fwd_2d.x);
+
+    // --- Overhead Realspace Sky (toggle with M: Sparse 2D Sheet vs. 3D Parallax Slab) ---
+    float3 horizon_void = float3(0.0001f, 0.0010f, 0.0004f);
+    float3 color = horizon_void;
+
+    if (ray.y > 0.0015f)
+    {
+        if (root.gal_up.w > 0.5f)
+        {
+            // Mode 1: 3-Layer Staggered-Depth Realspace Slab
+            float sky_h_mid = 1280.0f - altitude;
+            float t_mid = sky_h_mid / ray.y;
+            float2 sky_xz_mid = float2(ray.x * t_mid, travel_z + ray.z * t_mid);
+            float px_x_mid = t_mid * pixel_angle;
+            float px_z_mid = px_x_mid / max(ray.y, 0.015f);
+
+            float mid_fade = exp(-t_mid * 0.00014f);
+            float3 sky_col = lerp(horizon_void, float3(0.0002f, 0.0004f, 0.0007f), mid_fade);
+
+            // Whisper-subtle cosmic dust / Milky Way mist, filtered smoothly with px_z_mid.
+            float dust_vis = smoothstep(700.0f, 180.0f, px_z_mid);
+            float dust = fbm3(float3(sky_xz_mid * 0.00030f, 1.7f));
+            sky_col += float3(0.0018f, 0.0038f, 0.0070f) * smoothstep(0.42f, 0.86f, dust) * dust_vis * mid_fade;
+
+            // 3 sparser, staggered-height star layers for real 3D inter-star parallax.
+            sky_col += eval_star_slab_layer(ray, travel_z, altitude,  660.0f, pixel_angle, fwd_2d, right_2d, 340.0f,  1.0f, 1.40f, 0.22f, 0.00034f);
+            sky_col += eval_star_slab_layer(ray, travel_z, altitude, 1280.0f, pixel_angle, fwd_2d, right_2d, 380.0f, 17.0f, 0.95f, 0.28f, 0.00014f);
+            sky_col += eval_star_slab_layer(ray, travel_z, altitude, 2600.0f, pixel_angle, fwd_2d, right_2d, 560.0f, 43.0f, 0.65f, 0.28f, 0.00006f);
+
+            color = sky_col;
+        }
+        else
+        {
+            // Mode 0 (default): Sparse 2D Realspace Sheet
+            float sky_height = 760.0f - altitude;
+            float t_sky = sky_height / ray.y;
+            float2 sky_xz = float2(ray.x * t_sky, travel_z + ray.z * t_sky);
+            float px_x = t_sky * pixel_angle;
+            float px_z = px_x / max(ray.y, 0.015f);
+
+            float3 sky_col = float3(0.0002f, 0.0004f, 0.0007f);
+
+            float dust_vis = smoothstep(450.0f, 120.0f, px_z);
+            float dust = fbm3(float3(sky_xz * 0.00055f, 1.7f));
+            sky_col += float3(0.0015f, 0.0032f, 0.0060f) * smoothstep(0.45f, 0.88f, dust) * dust_vis;
+
+            // 3 much sparser star layers on the single 2D plane so the blackness above stays vast and uncrowded.
+            float star_emerge = smoothstep(0.09f, 0.28f, ray.y);
+            float3 stars = eval_star_plane_layer(sky_xz, 440.0f, px_x, px_z, fwd_2d, right_2d,  1.0f, 1.55f, 0.22f)
+                         + eval_star_plane_layer(sky_xz, 235.0f, px_x, px_z, fwd_2d, right_2d, 17.0f, 0.95f, 0.18f)
+                         + eval_star_plane_layer(sky_xz, 125.0f, px_x, px_z, fwd_2d, right_2d, 43.0f, 0.58f, 0.15f);
+            sky_col += stars * star_emerge;
+
+            float sky_haze = 1.0f - exp(-t_sky * 0.00028f);
+            color = lerp(sky_col, horizon_void, sky_haze);
+        }
+    }
+
+    // --- Endless Glittering Emerald-Green Energy Sea Below Horizon (y = 0) ---
+    if (ray.y < -0.0015f)
+    {
+        float t_sea = altitude / (-ray.y);
+        float2 xz = float2(ray.x * t_sea, travel_z + ray.z * t_sea);
+
+        // True lateral (px_x) and foreshortened depth (px_z) pixel footprints for zero moiré.
+        float px_x = t_sea * pixel_angle;
+        float px_z = px_x / max(-ray.y, 0.015f);
+
+        // 2 ultra-smooth, low-frequency, px_z-filtered ocean current layers (zero waves, zero moiré).
+        float c1_vis = smoothstep(260.0f, 65.0f, px_z);
+        float c2_vis = smoothstep(100.0f, 25.0f, px_z);
+        float c1 = lerp(0.5f, noise3(float3(xz * 0.0038f, t * 0.05f)), c1_vis);
+        float c2 = lerp(0.5f, noise3(float3(xz * 0.0095f + 19.3f, t * 0.08f)), c2_vis);
+        float sea_tone = c1 * 0.65f + c2 * 0.35f;
+
+        // Smooth, noise-free grazing Fresnel sheen for silky liquid luster toward the horizon.
+        float fresnel = pow(1.0f - saturate(-ray.y), 4.0f);
+
+        // 4 well-spaced, px_z-antialiased optical glitter layers spanning foreground to far horizon.
+        float glitter = eval_ocean_glitter(xz, t, 110.0f, px_x, px_z, fwd_2d, right_2d,  3.1f) * 1.15f
+                      + eval_ocean_glitter(xz, t,  48.0f, px_x, px_z, fwd_2d, right_2d, 19.7f) * 1.05f
+                      + eval_ocean_glitter(xz, t,  22.0f, px_x, px_z, fwd_2d, right_2d, 41.3f) * 0.95f
+                      + eval_ocean_glitter(xz, t,  10.0f, px_x, px_z, fwd_2d, right_2d, 73.9f) * 0.85f;
+        glitter *= lerp(0.50f, 1.0f, smoothstep(0.25f, 0.72f, sea_tone));
+
+        float3 abyss_green  = float3(0.0005f, 0.009f, 0.0038f);
+        float3 deep_emerald = float3(0.005f,  0.095f, 0.042f);
+        float3 bright_virid = float3(0.022f,  0.240f, 0.105f);
+        float3 white_crest  = float3(0.860f,  1.000f, 0.930f);
+
+        float3 sea_col = lerp(abyss_green, deep_emerald, smoothstep(0.18f, 0.56f, sea_tone));
+        sea_col = lerp(sea_col, bright_virid, smoothstep(0.46f, 0.84f, sea_tone));
+        sea_col += white_crest * (glitter * 1.55f);
+        sea_col += float3(0.04f, 0.24f, 0.13f) * fresnel * 0.45f;
+
+        // Recede quietly into the pitch-black horizon void.
+        float sea_haze = 1.0f - exp(-t_sea * 0.00038f);
+        color = lerp(sea_col, horizon_void, sea_haze);
+    }
+
+    // Whisper-soft breath of emerald-black between the two infinite planes.
+    color += float3(0.015f, 0.08f, 0.04f) * exp(-abs(ray.y) * 32.0f) * 0.04f;
+    return float4(color * fade, 1.0f);
+}

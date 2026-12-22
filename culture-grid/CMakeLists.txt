@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.24)
+project(culture_grid LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(NOT DEFINED CMAKE_PREFIX_PATH)
+    set(CMAKE_PREFIX_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../install")
+endif()
+
+find_package(NoGraphicsAPI CONFIG REQUIRED)
+find_package(NoGraphicsAPIUtility CONFIG REQUIRED)
+find_package(SDL3 CONFIG REQUIRED)
+
+set(shader_dir ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+set(grid_src   ${CMAKE_CURRENT_SOURCE_DIR}/shaders/grid.slang)
+set(stars_src  ${CMAKE_CURRENT_SOURCE_DIR}/shaders/stars.slang)
+set(shared_h   ${CMAKE_CURRENT_SOURCE_DIR}/src/grid_shared.h)
+
+set(grid_vert  ${shader_dir}/grid.vert.${NOGRAPHICSAPI_SHADER_EXTENSION})
+set(grid_frag  ${shader_dir}/grid.frag.${NOGRAPHICSAPI_SHADER_EXTENSION})
+set(stars_vert ${shader_dir}/stars.vert.${NOGRAPHICSAPI_SHADER_EXTENSION})
+set(stars_frag ${shader_dir}/stars.frag.${NOGRAPHICSAPI_SHADER_EXTENSION})
+
+NoGraphicsAPI_compile_slang(${grid_vert}  ${grid_src}  vertexMain   vertex   INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/src DEPENDS ${shared_h})
+NoGraphicsAPI_compile_slang(${grid_frag}  ${grid_src}  fragmentMain fragment INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/src DEPENDS ${shared_h})
+NoGraphicsAPI_compile_slang(${stars_vert} ${stars_src} vertexMain   vertex   INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/src DEPENDS ${shared_h})
+NoGraphicsAPI_compile_slang(${stars_frag} ${stars_src} fragmentMain fragment INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/src DEPENDS ${shared_h})
+
+add_executable(culture_grid
+    src/main.cpp
+    ${shared_h}
+    ${grid_src}
+    ${stars_src}
+    ${grid_vert}
+    ${grid_frag}
+    ${stars_vert}
+    ${stars_frag}
+)
+
+target_include_directories(culture_grid PRIVATE src)
+target_link_libraries(culture_grid PRIVATE
+    NoGraphicsAPI::NoGraphicsAPI
+    NoGraphicsAPIUtility::math
+    NoGraphicsAPIUtility::allocators
+    SDL3::SDL3
+)
+
+target_compile_options(culture_grid PRIVATE -fno-exceptions -fno-rtti -mavx2 -mfma -Wall -Wextra)
+
+target_compile_definitions(culture_grid PRIVATE
+    GRID_VERT_PATH="${grid_vert}"
+    GRID_FRAG_PATH="${grid_frag}"
+    STARS_VERT_PATH="${stars_vert}"
+    STARS_FRAG_PATH="${stars_frag}"
+)
