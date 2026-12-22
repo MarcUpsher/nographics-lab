@@ -9,6 +9,7 @@
 #include <NoGraphicsAPI/NoGraphicsAPI.hpp>
 #include <NoGraphicsAPIUtility/bump_allocator.hpp>
 #include <NoGraphicsAPIUtility/math.hpp>
+#include <NoGraphicsAPIUtility/texture_allocator.hpp>
 
 #include <SDL3/SDL.h>
 
@@ -23,7 +24,10 @@ namespace {
 constexpr uint32 kInitialWidth = 1280;
 constexpr uint32 kInitialHeight = 720;
 constexpr uint32 kStarCount = 60000;
+constexpr uint32 kParticleCount = 1048576; // 1M GPU compute particles (32 MB pure VRAM)
 constexpr uint64 kDataHeapSize = 8 * 1024 * 1024;
+constexpr uint64 kTextureHeapSize = 160 * 1024 * 1024;
+constexpr uint32 kBloomMips = 5;
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
@@ -133,7 +137,8 @@ void log_gpu_error(const char* message, bool /*is_warning*/) noexcept
     fprintf(stderr, "[NoGraphicsAPI] %s\n", message);
 }
 
-PSO* create_pso(Device* device, const char* vert_path, const char* frag_path, bool additive)
+PSO* create_pso(Device* device, const char* vert_path, const char* frag_path, bool additive,
+                Format target_format = Format::bgra8_srgb, const char* frag_entry = "fragmentMain")
 {
     const Span<byte> vert = read_file(vert_path);
     const Span<byte> frag = read_file(frag_path);
@@ -149,12 +154,21 @@ PSO* create_pso(Device* device, const char* vert_path, const char* frag_path, bo
 
     PSO* pso = create_graphics_pso(device, {
         .vertex = {.code = {vert.data, vert.size}, .entry_point = "vertexMain"},
-        .fragment = {.code = {frag.data, frag.size}, .entry_point = "fragmentMain"},
-        .color_targets = {{.format = Format::bgra8_srgb, .blend = blend}},
+        .fragment = {.code = {frag.data, frag.size}, .entry_point = frag_entry},
+        .color_targets = {{.format = target_format, .blend = blend}},
         .rasterization = {.cull = CullMode::none},
     });
     free(frag.data);
     free(vert.data);
+    return pso;
+}
+
+PSO* create_comp_pso(Device* device, const char* comp_path, const char* entry_point = "computeMain")
+{
+    const Span<byte> comp = read_file(comp_path);
+    if (!comp.data) return nullptr;
+    PSO* pso = create_compute_pso(device, {.code = {comp.data, comp.size}, .entry_point = entry_point});
+    free(comp.data);
     return pso;
 }
 
@@ -179,24 +193,53 @@ int main()
     if (!device) { SDL_DestroyWindow(window); SDL_Quit(); return 1; }
 
     printf("Culture Energy Grid on %s (%u stars)\n", get_device_caps(device).device_name, kStarCount);
-    printf("Controls: Left-drag / WASD look | Scroll/+/- zoom | [ / ] speed | M sky mode | F fullscreen | R reset | Esc quit\n");
+    printf("Controls: Left-drag / WASD look | Scroll/+/- zoom | [ / ] speed | M sky mode | U ultra mode | F fullscreen | R reset | Esc quit\n");
 
-    PSO* grid_pso  = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,  false);
-    PSO* stars_pso = create_pso(device, STARS_VERT_PATH, STARS_FRAG_PATH, true);
-    if (!grid_pso || !stars_pso)
+    PSO* grid_pso       = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       false, Format::bgra8_srgb,   "fragmentMain");
+    PSO* grid_hdr_pso   = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       false, Format::rgba16_float, "fragmentMain");
+    PSO* bloom_down_pso = create_pso(device, BLOOM_VERT_PATH, BLOOM_DOWN_FRAG_PATH, false, Format::rgba16_float, "downsampleMain");
+    PSO* bloom_up_pso   = create_pso(device, BLOOM_VERT_PATH, BLOOM_UP_FRAG_PATH,   true,  Format::rgba16_float, "upsampleMain");
+    PSO* bloom_comp_pso   = create_pso(device, BLOOM_VERT_PATH, BLOOM_COMP_FRAG_PATH, false, Format::bgra8_srgb,   "compositeMain");
+    PSO* stars_pso        = create_pso(device, STARS_VERT_PATH, STARS_FRAG_PATH,      true,  Format::bgra8_srgb,   "fragmentMain");
+    PSO* particle_cs_pso  = create_comp_pso(device, PART_COMP_PATH, "computeMain");
+    PSO* particle_gfx_pso = create_pso(device, PART_VERT_PATH,  PART_FRAG_PATH,       true,  Format::rgba16_float, "fragmentMain");
+    if (!grid_pso || !grid_hdr_pso || !bloom_down_pso || !bloom_up_pso || !bloom_comp_pso || !stars_pso || !particle_cs_pso || !particle_gfx_pso)
     {
-        destroy_pso(stars_pso); destroy_pso(grid_pso);
+        destroy_pso(particle_gfx_pso); destroy_pso(particle_cs_pso);
+        destroy_pso(stars_pso); destroy_pso(bloom_comp_pso); destroy_pso(bloom_up_pso);
+        destroy_pso(bloom_down_pso); destroy_pso(grid_hdr_pso); destroy_pso(grid_pso);
         destroy_device(device); SDL_DestroyWindow(window); SDL_Quit();
         return 1;
     }
 
+    // Bindless descriptor heaps + offscreen HDR / bloom texture allocator (used when Ultra mode is active).
+    TextureDescriptorHeap* tex_desc_heap = create_texture_descriptor_heap(device, 1 + kBloomMips);
+    SamplerDescriptorHeap* samp_desc_heap = create_sampler_descriptor_heap(device, 1);
+    write_sampler_descriptor(samp_desc_heap, 0, {
+        .min_filter = Filter::linear,
+        .mag_filter = Filter::linear,
+        .address_u = AddressMode::clamp_to_edge,
+        .address_v = AddressMode::clamp_to_edge,
+    });
+    TextureHeap texture_heap = create_texture_heap(device, kTextureHeapSize);
+    TextureAllocator texture_alloc(device, texture_heap, 16);
+    PlacedTexture scene_tex{};
+    RenderView* scene_view = nullptr;
+    PlacedTexture bloom_tex[kBloomMips]{};
+    RenderView* bloom_view[kBloomMips]{};
+    uint32x2 bloom_ext[kBloomMips]{};
+    uint32x2 scene_extent{};
+
     GpuHeap data_heap = create_gpu_heap(device, kDataHeapSize);
     BumpAllocator data_alloc(data_heap.range);
-    const GpuCpuRange<byte> frame_ranges[2] = { data_alloc.allocate(4096), data_alloc.allocate(4096) };
+    const GpuCpuRange<byte> frame_ranges[2] = { data_alloc.allocate(16384), data_alloc.allocate(16384) };
     const GpuCpuRange<Star> star_mem = data_alloc.allocate<Star>(kStarCount);
     generate_upper_vault_stars(star_mem.cpu, kStarCount);
 
-    const float3 gal_up = v3_norm(v3(-0.34f, 0.84f, 0.42f));
+    // Dedicated GPU-only VRAM buffer for 1M compute-simulated Energy Grid wake particles.
+    GpuHeap particle_heap = create_gpu_heap(device, uint64(kParticleCount) * sizeof(Particle), MemoryType::gpu_only);
+    bool particles_initialized = false;
+
     const DeviceCaps& caps = get_device_caps(device);
     TimelinePoint completion{.semaphore = create_timeline_semaphore(device)};
     CommandPool* pools[2] = {create_command_pool(device), create_command_pool(device)};
@@ -212,6 +255,8 @@ int main()
     float speed = 440.0f;
     float travel_z = 0.0f;
     bool sky_3d_slab = false;
+    bool ultra_mode = false;
+    float ultra_mix = 0.0f;
     bool dragging = false;
     bool fullscreen = true;
 
@@ -270,6 +315,11 @@ int main()
                     sky_3d_slab = !sky_3d_slab;
                     printf("Sky mode: %s\n", sky_3d_slab ? "3D Parallax Slab" : "2D Realspace Sheet");
                 }
+                else if (event.key.key == SDLK_U)
+                {
+                    ultra_mode = !ultra_mode;
+                    printf("Render mode: %s\n", ultra_mode ? "ULTRA (HDR Bloom + Volumetric Grid + 1M GPU Compute Particles)" : "BASE");
+                }
                 else if (event.key.key == SDLK_F || event.key.key == SDLK_F11) { fullscreen = !fullscreen; SDL_SetWindowFullscreen(window, fullscreen); }
                 break;
             default:
@@ -291,6 +341,12 @@ int main()
         yaw_vel *= damp;
         pitch_vel *= damp;
         fov_deg += (target_fov_deg - fov_deg) * (1.0f - expf(-dt * 8.0f));
+
+        // Smooth ~2s ramp between lightweight Base mode and GPU-heavy Ultra mode.
+        const float target_ultra = ultra_mode ? 1.0f : 0.0f;
+        ultra_mix += (target_ultra - ultra_mix) * (1.0f - expf(-dt * 1.8f));
+        if (!ultra_mode && ultra_mix < 0.001f)
+            ultra_mix = 0.0f;
 
         // Hurtling steadily forward high above the vast, glittering emerald energy sea (zero roll!).
         travel_z += dt * speed;
@@ -329,22 +385,193 @@ int main()
             .cam_up       = {.x = cam_up.x,      .y = cam_up.y,      .z = cam_up.z,      .w = view_w},
             .cam_forward  = {.x = cam_forward.x, .y = cam_forward.y, .z = cam_forward.z, .w = view_h},
             .sim_params   = {.x = travel_z,      .y = elapsed,       .z = altitude,      .w = fade},
-            .gal_up       = {.x = gal_up.x,      .y = gal_up.y,      .z = gal_up.z,      .w = sky_3d_slab ? 1.0f : 0.0f},
+            .gal_up       = {.x = ultra_mix,     .y = 0.0f,          .z = 0.0f,          .w = sky_3d_slab ? 1.0f : 0.0f},
         };
 
-        begin_render_pass(cmd, {
-            .colors = {{
-                .render_view = frame.render_view,
-                .load = LoadOp::clear,
-                .clear = {.x = 0.0f, .y = 0.0f, .z = 0.0f, .w = 1.0f},
-            }},
-        });
+        if (ultra_mix <= 0.001f)
+        {
+            // Base mode: single ultra-fast pass straight to swapchain (zero offscreen/bloom overhead).
+            begin_render_pass(cmd, {
+                .colors = {{
+                    .render_view = frame.render_view,
+                    .load = LoadOp::clear,
+                    .clear = {.x = 0.0f, .y = 0.0f, .z = 0.0f, .w = 1.0f},
+                }},
+            });
+            bind_pso(cmd, grid_pso);
+            draw(cmd, root.gpu, 3);
+            end_render_pass(cmd);
+        }
+        else
+        {
+            // Ultra mode: HDR scene -> 5-mip bloom downsample -> 4 additive upsamples -> ACES composite.
+            if (frame.extent.x != scene_extent.x || frame.extent.y != scene_extent.y)
+            {
+                if (scene_tex.texture)
+                    wait_timeline(completion);
 
-        // Single clean fullscreen pass: overhead 2D Realspace plane + emerald Energy Grid sea below.
-        bind_pso(cmd, grid_pso);
-        draw(cmd, root.gpu, 3);
+                destroy_render_view(scene_view);
+                texture_alloc.free(scene_tex);
+                for (uint32 m = 0; m < kBloomMips; ++m)
+                {
+                    destroy_render_view(bloom_view[m]);
+                    texture_alloc.free(bloom_tex[m]);
+                }
 
-        end_render_pass(cmd);
+                scene_tex = texture_alloc.allocate({
+                    .extent = {.x = frame.extent.x, .y = frame.extent.y, .z = 1},
+                    .format = Format::rgba16_float,
+                    .usage = TextureUsage::color_attachment | TextureUsage::sampled,
+                });
+                initialize_texture(cmd, scene_tex.texture);
+                scene_view = create_render_view(scene_tex.texture);
+                write_texture_descriptor(tex_desc_heap, 0, scene_tex.texture, TextureDescriptorType::sampled);
+
+                uint32 mw = frame.extent.x;
+                uint32 mh = frame.extent.y;
+                for (uint32 m = 0; m < kBloomMips; ++m)
+                {
+                    mw = mw > 2 ? (mw / 2) : 1;
+                    mh = mh > 2 ? (mh / 2) : 1;
+                    bloom_ext[m] = {.x = mw, .y = mh};
+                    bloom_tex[m] = texture_alloc.allocate({
+                        .extent = {.x = mw, .y = mh, .z = 1},
+                        .format = Format::rgba16_float,
+                        .usage = TextureUsage::color_attachment | TextureUsage::sampled,
+                    });
+                    initialize_texture(cmd, bloom_tex[m].texture);
+                    bloom_view[m] = create_render_view(bloom_tex[m].texture);
+                    write_texture_descriptor(tex_desc_heap, 1 + m, bloom_tex[m].texture, TextureDescriptorType::sampled);
+                }
+                scene_extent = frame.extent;
+            }
+
+            // Dispatch GPU compute update for 1M Energy Grid wake particles in pure VRAM.
+            const GpuCpuRange<ParticleRoot> p_root = frame_data.allocate_root<ParticleRoot>();
+            *p_root.cpu = {
+                .particles      = reinterpret_cast<Particle*>(particle_heap.range.gpu),
+                .particle_count = kParticleCount,
+                .tan_half_fov   = tanf(fov_deg * 0.5f * kDegToRad),
+                .cam_right      = {.x = cam_right.x,   .y = cam_right.y,   .z = cam_right.z,   .w = view_w / view_h},
+                .cam_up         = {.x = cam_up.x,      .y = cam_up.y,      .z = cam_up.z,      .w = view_w},
+                .cam_forward    = {.x = cam_forward.x, .y = cam_forward.y, .z = cam_forward.z, .w = view_h},
+                .sim            = {.x = dt,            .y = elapsed,       .z = speed,         .w = particles_initialized ? 0.0f : 1.0f},
+                .params         = {.x = altitude,      .y = ultra_mix,     .z = travel_z,      .w = 0.0f},
+            };
+            particles_initialized = true;
+
+            barrier(cmd, Stage::vertex, Access::shader_read, Stage::compute, Access::shader_write);
+            bind_pso(cmd, particle_cs_pso);
+            dispatch(cmd, p_root.gpu, {.x = kParticleCount / 256, .y = 1, .z = 1});
+            barrier(cmd, Stage::compute, Access::shader_write, Stage::vertex, Access::shader_read);
+
+            // Pass 1: HDR scene render (volumetric grid depth + 1M additive HDR sparks).
+            barrier(cmd, Stage::fragment, Access::shader_read, Stage::color_output, Access::color_write);
+            begin_render_pass(cmd, {
+                .colors = {{
+                    .render_view = scene_view,
+                    .load = LoadOp::clear,
+                    .clear = {.x = 0.0f, .y = 0.0f, .z = 0.0f, .w = 1.0f},
+                }},
+            });
+            bind_pso(cmd, grid_hdr_pso);
+            draw(cmd, root.gpu, 3);
+            bind_pso(cmd, particle_gfx_pso);
+            draw(cmd, p_root.gpu, kParticleCount * 6);
+            end_render_pass(cmd);
+
+            set_texture_descriptor_heap(cmd, tex_desc_heap);
+            set_sampler_descriptor_heap(cmd, samp_desc_heap);
+
+            // Passes 2..6: 5-mip energy-preserving downsample pyramid.
+            for (uint32 m = 0; m < kBloomMips; ++m)
+            {
+                barrier(cmd, Stage::color_output, Access::color_write, Stage::fragment, Access::shader_read);
+                const uint32 src_slot = (m == 0) ? 0u : m;
+                const uint32 src_w = (m == 0) ? frame.extent.x : bloom_ext[m - 1].x;
+                const uint32 src_h = (m == 0) ? frame.extent.y : bloom_ext[m - 1].y;
+                const GpuCpuRange<BloomRoot> b_root = frame_data.allocate_root<BloomRoot>();
+                *b_root.cpu = {
+                    .src_tex_idx = src_slot,
+                    .inv_src_w   = 1.0f / float(src_w),
+                    .inv_src_h   = 1.0f / float(src_h),
+                    .param0      = (m == 0) ? 0.75f : 0.0f,
+                    .param1      = 0.0f,
+                    .param2      = 0.0f,
+                    .pad0        = 0.0f,
+                    .pad1        = 0.0f,
+                };
+                begin_render_pass(cmd, {
+                    .colors = {{
+                        .render_view = bloom_view[m],
+                        .load = LoadOp::clear,
+                        .clear = {.x = 0.0f, .y = 0.0f, .z = 0.0f, .w = 1.0f},
+                    }},
+                });
+                set_texture_descriptor_heap(cmd, tex_desc_heap);
+                set_sampler_descriptor_heap(cmd, samp_desc_heap);
+                bind_pso(cmd, bloom_down_pso);
+                draw(cmd, b_root.gpu, 3);
+                end_render_pass(cmd);
+            }
+
+            // Passes 7..10: 4 additive tent upsample passes (4 -> 3 -> 2 -> 1 -> 0).
+            for (int m = int(kBloomMips) - 2; m >= 0; --m)
+            {
+                barrier(cmd, Stage::color_output, Access::color_write, Stage::fragment, Access::shader_read);
+                const uint32 src_slot = uint32(m + 2);
+                const GpuCpuRange<BloomRoot> b_root = frame_data.allocate_root<BloomRoot>();
+                *b_root.cpu = {
+                    .src_tex_idx = src_slot,
+                    .inv_src_w   = 1.0f / float(bloom_ext[m + 1].x),
+                    .inv_src_h   = 1.0f / float(bloom_ext[m + 1].y),
+                    .param0      = 1.35f,
+                    .param1      = 0.0f,
+                    .param2      = 0.0f,
+                    .pad0        = 0.0f,
+                    .pad1        = 0.0f,
+                };
+                begin_render_pass(cmd, {
+                    .colors = {{
+                        .render_view = bloom_view[m],
+                        .load = LoadOp::load,
+                        .clear = {.x = 0.0f, .y = 0.0f, .z = 0.0f, .w = 1.0f},
+                    }},
+                });
+                set_texture_descriptor_heap(cmd, tex_desc_heap);
+                set_sampler_descriptor_heap(cmd, samp_desc_heap);
+                bind_pso(cmd, bloom_up_pso);
+                draw(cmd, b_root.gpu, 3);
+                end_render_pass(cmd);
+            }
+
+            // Pass 11: Final HDR composite + ACES filmic tonemapping to swapchain.
+            barrier(cmd, Stage::color_output, Access::color_write, Stage::fragment, Access::shader_read);
+            const GpuCpuRange<BloomRoot> c_root = frame_data.allocate_root<BloomRoot>();
+            *c_root.cpu = {
+                .src_tex_idx = 0u,
+                .inv_src_w   = 0.0f,
+                .inv_src_h   = 0.0f,
+                .param0      = ultra_mix,
+                .param1      = 0.34f,
+                .param2      = fade,
+                .pad0        = 0.0f,
+                .pad1        = 0.0f,
+            };
+            begin_render_pass(cmd, {
+                .colors = {{
+                    .render_view = frame.render_view,
+                    .load = LoadOp::clear,
+                    .clear = {.x = 0.0f, .y = 0.0f, .z = 0.0f, .w = 1.0f},
+                }},
+            });
+            set_texture_descriptor_heap(cmd, tex_desc_heap);
+            set_sampler_descriptor_heap(cmd, samp_desc_heap);
+            bind_pso(cmd, bloom_comp_pso);
+            draw(cmd, c_root.gpu, 3);
+            end_render_pass(cmd);
+        }
+
         end_commands(cmd);
 
         completion.value++;
@@ -355,8 +582,25 @@ int main()
     destroy_command_pool(pools[1]);
     destroy_command_pool(pools[0]);
     destroy_timeline_semaphore(completion.semaphore);
+    destroy_pso(particle_gfx_pso);
+    destroy_pso(particle_cs_pso);
     destroy_pso(stars_pso);
+    destroy_pso(bloom_comp_pso);
+    destroy_pso(bloom_up_pso);
+    destroy_pso(bloom_down_pso);
+    destroy_pso(grid_hdr_pso);
     destroy_pso(grid_pso);
+    destroy_gpu_heap(particle_heap);
+    for (uint32 m = 0; m < kBloomMips; ++m)
+    {
+        destroy_render_view(bloom_view[m]);
+        texture_alloc.free(bloom_tex[m]);
+    }
+    destroy_render_view(scene_view);
+    texture_alloc.free(scene_tex);
+    destroy_texture_heap(texture_heap);
+    destroy_sampler_descriptor_heap(samp_desc_heap);
+    destroy_texture_descriptor_heap(tex_desc_heap);
     destroy_gpu_heap(data_heap);
     destroy_device(device);
     SDL_DestroyWindow(window);

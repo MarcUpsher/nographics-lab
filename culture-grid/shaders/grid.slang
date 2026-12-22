@@ -197,6 +197,7 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
     float t        = root.sim_params.y;
     float altitude = root.sim_params.z;
     float fade     = root.sim_params.w;
+    float ultra    = root.gal_up.x;
 
     float pixel_angle = (2.0f * root.tan_half_fov) / max(root.cam_forward.w, 1.0f);
     float r_horiz = length(ray.xz);
@@ -209,6 +210,7 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
 
     if (ray.y > 0.0015f)
     {
+        float star_hdr = 1.0f + ultra * 0.85f;
         if (root.gal_up.w > 0.5f)
         {
             // Mode 1: 3-Layer Staggered-Depth Realspace Slab
@@ -227,9 +229,10 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
             sky_col += float3(0.0018f, 0.0038f, 0.0070f) * smoothstep(0.42f, 0.86f, dust) * dust_vis * mid_fade;
 
             // 3 sparser, staggered-height star layers for real 3D inter-star parallax.
-            sky_col += eval_star_slab_layer(ray, travel_z, altitude,  660.0f, pixel_angle, fwd_2d, right_2d, 340.0f,  1.0f, 1.40f, 0.22f, 0.00034f);
-            sky_col += eval_star_slab_layer(ray, travel_z, altitude, 1280.0f, pixel_angle, fwd_2d, right_2d, 380.0f, 17.0f, 0.95f, 0.28f, 0.00014f);
-            sky_col += eval_star_slab_layer(ray, travel_z, altitude, 2600.0f, pixel_angle, fwd_2d, right_2d, 560.0f, 43.0f, 0.65f, 0.28f, 0.00006f);
+            float3 slab_stars = eval_star_slab_layer(ray, travel_z, altitude,  660.0f, pixel_angle, fwd_2d, right_2d, 340.0f,  1.0f, 1.40f, 0.22f, 0.00034f)
+                              + eval_star_slab_layer(ray, travel_z, altitude, 1280.0f, pixel_angle, fwd_2d, right_2d, 380.0f, 17.0f, 0.95f, 0.28f, 0.00014f)
+                              + eval_star_slab_layer(ray, travel_z, altitude, 2600.0f, pixel_angle, fwd_2d, right_2d, 560.0f, 43.0f, 0.65f, 0.28f, 0.00006f);
+            sky_col += slab_stars * star_hdr;
 
             color = sky_col;
         }
@@ -253,7 +256,7 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
             float3 stars = eval_star_plane_layer(sky_xz, 440.0f, px_x, px_z, fwd_2d, right_2d,  1.0f, 1.55f, 0.22f)
                          + eval_star_plane_layer(sky_xz, 235.0f, px_x, px_z, fwd_2d, right_2d, 17.0f, 0.95f, 0.18f)
                          + eval_star_plane_layer(sky_xz, 125.0f, px_x, px_z, fwd_2d, right_2d, 43.0f, 0.58f, 0.15f);
-            sky_col += stars * star_emerge;
+            sky_col += stars * (star_emerge * star_hdr);
 
             float sky_haze = 1.0f - exp(-t_sky * 0.00028f);
             color = lerp(sky_col, horizon_void, sky_haze);
@@ -294,15 +297,42 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
 
         float3 sea_col = lerp(abyss_green, deep_emerald, smoothstep(0.18f, 0.56f, sea_tone));
         sea_col = lerp(sea_col, bright_virid, smoothstep(0.46f, 0.84f, sea_tone));
-        sea_col += white_crest * (glitter * 1.55f);
+        sea_col += white_crest * (glitter * 1.55f * (1.0f + ultra * 1.15f));
         sea_col += float3(0.04f, 0.24f, 0.13f) * fresnel * 0.45f;
 
-        // Recede quietly into the pitch-black horizon void.
+        // Volumetric 3D subsurface Energy Grid depth raymarch (Ultra mode only).
         float sea_haze = 1.0f - exp(-t_sea * 0.00038f);
+        if (ultra > 0.001f)
+        {
+            float3 sub_dir = normalize(float3(ray.x * 0.78f, ray.y, ray.z * 0.78f));
+            float3 vol_accum = float3(0.0f, 0.0f, 0.0f);
+            static const int kVolSteps = 24;
+            float d_min = 10.0f;
+            float d_max = 260.0f;
+            float d_step = (d_max - d_min) / float(kVolSteps);
+            float3 absorb_k = float3(0.022f, 0.0055f, 0.013f);
+
+            for (int v = 0; v < kVolSteps; ++v)
+            {
+                float depth = d_min + (float(v) + 0.5f) * d_step;
+                float3 vp = float3(xz.x, 0.0f, xz.y) + sub_dir * depth;
+                float n_val = noise3(float3(vp.xz * 0.0085f + float2(t * 0.04f, -t * 0.03f), vp.y * 0.014f + t * 0.12f));
+                float filament = pow(1.0f - abs(n_val * 2.0f - 1.0f), 3.0f);
+                float3 trans = exp(-depth * absorb_k);
+                float3 fil_col = lerp(float3(0.01f, 0.22f, 0.10f), float3(0.16f, 0.85f, 0.48f), filament);
+                vol_accum += fil_col * filament * trans * (d_step * 0.014f);
+            }
+            sea_col += vol_accum * ultra * (1.0f - sea_haze * 0.65f);
+        }
+
+        // Recede quietly into the pitch-black horizon void.
         color = lerp(sea_col, horizon_void, sea_haze);
     }
 
     // Whisper-soft breath of emerald-black between the two infinite planes.
     color += float3(0.015f, 0.08f, 0.04f) * exp(-abs(ray.y) * 32.0f) * 0.04f;
+
+    if (ultra > 0.001f)
+        return float4(color, 1.0f); // HDR pass: compositeMain applies ACES tonemap + fade
     return float4(color * fade, 1.0f);
 }

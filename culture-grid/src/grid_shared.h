@@ -22,10 +22,45 @@ struct GridRoot
     float4 cam_forward;   // xyz = camera forward, w = viewport height in pixels
 
     float4 sim_params;    // x = travel_z, y = time_sec, z = altitude, w = fade [0..1]
-    float4 gal_up;        // xyz = tilted galactic north pole for subtle Milky Way above horizon
+    float4 gal_up;        // x = ultra_mix [0..1], y/z = unused, w = sky_3d_slab (0 or 1)
+};
+
+struct BloomRoot
+{
+    uint32 src_tex_idx;
+    float  inv_src_w;
+    float  inv_src_h;
+    float  param0; // downsample: threshold; upsample: filter_radius; composite: ultra_mix
+    float  param1; // composite: bloom_strength
+    float  param2; // composite: fade
+    float  pad0;
+    float  pad1;
+};
+
+struct Particle
+{
+    float4 pos_age;  // xyz = pos (x,z relative to camera travel_z; y = height above sea), w = age [0..1]
+    float4 vel_seed; // xyz = velocity, w = per-particle seed [0..1]
+};
+
+struct ParticleRoot
+{
+    Particle* particles;
+    uint32 particle_count;
+    float  tan_half_fov;
+
+    float4 cam_right;    // xyz = camera right,   w = aspect
+    float4 cam_up;       // xyz = camera up,      w = view_w
+    float4 cam_forward;  // xyz = camera forward, w = view_h
+
+    float4 sim;          // x = dt, y = time_sec, z = speed, w = init_flag (1.0 on first Ultra frame)
+    float4 params;       // x = altitude, y = ultra_mix, z = travel_z, w = 0.0
 };
 
 #if !defined(__SLANG__)
 static_assert(sizeof(Star) == 32);
 static_assert(sizeof(GridRoot) == 96);
+static_assert(sizeof(BloomRoot) == 32);
+static_assert(sizeof(Particle) == 32);
+static_assert(sizeof(ParticleRoot) == 96);
 #endif
