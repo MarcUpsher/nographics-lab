@@ -149,12 +149,11 @@ float3 eval_star_plane_layer(float2 xz, float cell_size, float px_x, float px_z,
 }
 
 // Staggered-height star slab layer so overhead stars drift with true 3D depth parallax.
-float3 eval_star_slab_layer(float3 ray, float travel_z, float altitude, float plane_y,
+float3 eval_star_slab_layer(float3 ray, float travel_z, float sky_h,
                             float pixel_angle, float2 fwd_2d, float2 right_2d,
                             float cell_size, float seed, float bright_scale, float density,
                             float haze_k, float ultra)
 {
-    float sky_h = plane_y - altitude;
     float t_sky = sky_h / ray.y;
     float2 sky_xz = float2(ray.x * t_sky, travel_z + ray.z * t_sky);
     float px_x = t_sky * pixel_angle;
@@ -164,7 +163,7 @@ float3 eval_star_slab_layer(float3 ray, float travel_z, float altitude, float pl
 }
 
 // Volumetric 3D raymarched emission & reflection nebulae (Ultra mode only).
-void eval_volumetric_nebula(float3 ray, float travel_z, float altitude, float t, float ultra, int neb_steps,
+void eval_volumetric_nebula(float3 ray, float travel_z, float altitude, float sky_dist, float t, float ultra, int neb_steps,
                             out float3 out_glow, out float out_trans)
 {
     out_glow = float3(0.0f, 0.0f, 0.0f);
@@ -174,8 +173,8 @@ void eval_volumetric_nebula(float3 ray, float travel_z, float altitude, float t,
     if (horizon_mask <= 0.001f)
         return;
 
-    float t0 = (760.0f - altitude) / ray.y;
-    float t1 = min((1520.0f - altitude) / ray.y, t0 + 2600.0f);
+    float t0 = sky_dist / ray.y;
+    float t1 = min((sky_dist + 760.0f) / ray.y, t0 + 2600.0f);
     if (t1 <= t0)
         return;
 
@@ -402,6 +401,116 @@ float eval_ocean_glitter(float2 xz, float t, float cell_size, float px_x, float 
     return sum * alias_fade;
 }
 
+// Overhead Realspace sky evaluation (used above the horizon normally, and mirrored across y=0 during close pass-through).
+float3 eval_realspace_sky(float3 ray, float sy_abs, float travel_z, float altitude, float sky_dist,
+                          float t, float ultra, float pixel_angle, float2 fwd_2d, float2 right_2d,
+                          int vol_neb_steps, float3 horizon_void)
+{
+    float3 sym_ray = float3(ray.x, sy_abs, ray.z);
+    float close_t = smoothstep(180.0f, 25.0f, sky_dist);
+    float ultra_close_t = smoothstep(75.0f, 12.0f, sky_dist);
+    float micro_close_t = smoothstep(26.0f, 3.0f, sky_dist);
+
+    float star_hdr = 1.0f + ultra * 0.85f;
+    if (root.gal_up.w > 0.5f)
+    {
+        // Mode 1: 3-Layer Staggered-Depth Realspace Slab
+        float sky_scale = sky_dist / 380.0f;
+        float sky_h_mid = 900.0f * sky_scale;
+        float t_mid = sky_h_mid / sy_abs;
+        float2 sky_xz_mid = float2(ray.x * t_mid, travel_z + ray.z * t_mid);
+        float px_x_mid = t_mid * pixel_angle;
+        float px_z_mid = px_x_mid / max(sy_abs, 0.015f);
+
+        float mid_fade = exp(-t_mid * 0.00014f);
+        float3 sky_col = lerp(horizon_void, float3(0.0002f, 0.0004f, 0.0007f), mid_fade);
+
+        // Whisper-subtle cosmic dust / Milky Way mist, filtered smoothly with px_z_mid.
+        float dust_vis = smoothstep(700.0f, 180.0f, px_z_mid);
+        float dust = fbm3(float3(sky_xz_mid * 0.00030f, 1.7f));
+        sky_col += float3(0.0018f, 0.0038f, 0.0070f) * smoothstep(0.42f, 0.86f, dust) * dust_vis * mid_fade;
+
+        // 3 sparser, staggered-height star layers for real 3D inter-star parallax.
+        float3 slab_stars = eval_star_slab_layer(sym_ray, travel_z,  280.0f * sky_scale, pixel_angle, fwd_2d, right_2d, 340.0f,  1.0f, 1.40f, 0.22f, 0.00034f, ultra)
+                          + eval_star_slab_layer(sym_ray, travel_z,  900.0f * sky_scale, pixel_angle, fwd_2d, right_2d, 380.0f, 17.0f, 0.95f, 0.28f, 0.00014f, ultra)
+                          + eval_star_slab_layer(sym_ray, travel_z, 2220.0f * sky_scale, pixel_angle, fwd_2d, right_2d, 560.0f, 43.0f, 0.65f, 0.28f, 0.00006f, ultra);
+        if (close_t > 0.001f)
+        {
+            slab_stars += eval_star_slab_layer(sym_ray, travel_z, 120.0f * sky_scale, pixel_angle, fwd_2d, right_2d, 64.0f, 71.0f, 0.65f, 0.14f, 0.00050f, ultra) * close_t;
+        }
+
+        if (ultra > 0.001f)
+        {
+            float3 neb_glow;
+            float neb_trans;
+            eval_volumetric_nebula(sym_ray, travel_z, altitude, sky_dist, t, ultra, vol_neb_steps, neb_glow, neb_trans);
+            float3 clusters = eval_star_clusters(sky_xz_mid, px_x_mid, px_z_mid, fwd_2d, right_2d, ultra);
+            sky_col += slab_stars * (star_hdr * lerp(1.0f, neb_trans, 0.50f * ultra));
+            sky_col += (neb_glow + clusters) * mid_fade;
+        }
+        else
+        {
+            sky_col += slab_stars * star_hdr;
+        }
+
+        return sky_col;
+    }
+
+    // Mode 0 (default): Sparse 2D Realspace Sheet
+    float sky_height = sky_dist;
+    float t_sky = sky_height / sy_abs;
+    float2 sky_xz = float2(ray.x * t_sky, travel_z + ray.z * t_sky);
+    float px_x = t_sky * pixel_angle;
+    float px_z = px_x / max(sy_abs, 0.015f);
+
+    float3 sky_col = float3(0.0002f, 0.0004f, 0.0007f);
+
+    float dust_vis = smoothstep(450.0f, 120.0f, px_z);
+    float dust = fbm3(float3(sky_xz * 0.00055f, 1.7f));
+    sky_col += float3(0.0015f, 0.0032f, 0.0060f) * smoothstep(0.45f, 0.88f, dust) * dust_vis;
+
+    // 3 much sparser star layers on the single 2D plane so the blackness above stays vast and uncrowded.
+    float emerge_lo = lerp(0.09f, 0.015f, close_t);
+    float emerge_hi = lerp(0.28f, 0.10f, close_t);
+    float star_emerge = smoothstep(emerge_lo, emerge_hi, sy_abs);
+    float3 stars = eval_star_plane_layer(sky_xz, 440.0f, px_x, px_z, fwd_2d, right_2d,  1.0f, 1.55f, 0.22f, ultra)
+                 + eval_star_plane_layer(sky_xz, 235.0f, px_x, px_z, fwd_2d, right_2d, 17.0f, 0.95f, 0.18f, ultra)
+                 + eval_star_plane_layer(sky_xz, 125.0f, px_x, px_z, fwd_2d, right_2d, 43.0f, 0.58f, 0.15f, ultra);
+    if (close_t > 0.001f)
+    {
+        stars += (eval_star_plane_layer(sky_xz, 62.0f, px_x, px_z, fwd_2d, right_2d,  71.0f, 0.68f, 0.13f, ultra)
+                + eval_star_plane_layer(sky_xz, 28.0f, px_x, px_z, fwd_2d, right_2d, 109.0f, 0.58f, 0.14f, ultra))
+                * close_t;
+    }
+    if (ultra_close_t > 0.001f)
+    {
+        stars += eval_star_plane_layer(sky_xz, 13.0f, px_x, px_z, fwd_2d, right_2d, 149.0f, 0.50f, 0.15f, ultra)
+               * ultra_close_t;
+    }
+    if (micro_close_t > 0.001f)
+    {
+        stars += eval_star_plane_layer(sky_xz, 5.5f, px_x, px_z, fwd_2d, right_2d, 193.0f, 0.42f, 0.16f, ultra)
+               * micro_close_t;
+    }
+
+    if (ultra > 0.001f)
+    {
+        float3 neb_glow;
+        float neb_trans;
+        eval_flat_2d_nebula(sky_xz, px_z, t, ultra, neb_glow, neb_trans);
+        float3 clusters = eval_star_clusters(sky_xz, px_x, px_z, fwd_2d, right_2d, ultra);
+        sky_col += stars * (star_emerge * star_hdr * lerp(1.0f, neb_trans, 0.50f * ultra));
+        sky_col += (neb_glow + clusters) * star_emerge;
+    }
+    else
+    {
+        sky_col += stars * (star_emerge * star_hdr);
+    }
+
+    float sky_haze = 1.0f - exp(-t_sky * 0.00028f);
+    return lerp(sky_col, horizon_void, sky_haze);
+}
+
 [shader("fragment")]
 float4 fragmentMain(GridVertexOut input) : SV_Target0
 {
@@ -417,6 +526,26 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
     float ultra         = root.gal_up.x;
     int vol_grid_steps  = clamp(int(root.gal_up.y + 0.5f), 16, 96);
     int vol_neb_steps   = clamp(int(root.gal_up.z + 0.5f), 20, 112);
+    float realspace_mix = root.transition.x;
+    float sing_p        = root.transition.y;
+    float sea_reveal    = root.transition.z;
+    float grid_flip     = (root.transition.w < 0.0f) ? -1.0f : 1.0f;
+    float sky_dist      = max(abs(root.transition.w), 2.5f);
+    float sy            = ray.y * grid_flip;
+
+    // Deep pitch-black 3D Realspace backdrop (+ whisper-subtle Milky Way mist).
+    float3 realspace_bg = float3(0.00015f, 0.0003f, 0.0006f);
+    if (realspace_mix > 0.001f || abs(sing_p) > 0.001f)
+    {
+        float mw_n = fbm3(ray * 2.4f + float3(1.1f, 0.4f, 2.7f));
+        realspace_bg += float3(0.0016f, 0.0028f, 0.0052f) * smoothstep(0.45f, 0.85f, mw_n);
+    }
+    if (realspace_mix >= 0.999f && abs(sing_p) <= 0.001f)
+    {
+        if (ultra > 0.001f)
+            return float4(realspace_bg, 1.0f);
+        return float4(realspace_bg * fade, 1.0f);
+    }
 
     float pixel_angle = (2.0f * root.tan_half_fov) / max(root.cam_forward.w, 1.0f);
     float r_horiz = length(ray.xz);
@@ -427,96 +556,20 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
     float3 horizon_void = float3(0.0001f, 0.0010f, 0.0004f);
     float3 color = horizon_void;
 
-    if (ray.y > 0.0015f)
+    if (sy > 0.0015f)
     {
-        float star_hdr = 1.0f + ultra * 0.85f;
-        if (root.gal_up.w > 0.5f)
-        {
-            // Mode 1: 3-Layer Staggered-Depth Realspace Slab
-            float sky_h_mid = 1280.0f - altitude;
-            float t_mid = sky_h_mid / ray.y;
-            float2 sky_xz_mid = float2(ray.x * t_mid, travel_z + ray.z * t_mid);
-            float px_x_mid = t_mid * pixel_angle;
-            float px_z_mid = px_x_mid / max(ray.y, 0.015f);
-
-            float mid_fade = exp(-t_mid * 0.00014f);
-            float3 sky_col = lerp(horizon_void, float3(0.0002f, 0.0004f, 0.0007f), mid_fade);
-
-            // Whisper-subtle cosmic dust / Milky Way mist, filtered smoothly with px_z_mid.
-            float dust_vis = smoothstep(700.0f, 180.0f, px_z_mid);
-            float dust = fbm3(float3(sky_xz_mid * 0.00030f, 1.7f));
-            sky_col += float3(0.0018f, 0.0038f, 0.0070f) * smoothstep(0.42f, 0.86f, dust) * dust_vis * mid_fade;
-
-            // 3 sparser, staggered-height star layers for real 3D inter-star parallax.
-            float3 slab_stars = eval_star_slab_layer(ray, travel_z, altitude,  660.0f, pixel_angle, fwd_2d, right_2d, 340.0f,  1.0f, 1.40f, 0.22f, 0.00034f, ultra)
-                              + eval_star_slab_layer(ray, travel_z, altitude, 1280.0f, pixel_angle, fwd_2d, right_2d, 380.0f, 17.0f, 0.95f, 0.28f, 0.00014f, ultra)
-                              + eval_star_slab_layer(ray, travel_z, altitude, 2600.0f, pixel_angle, fwd_2d, right_2d, 560.0f, 43.0f, 0.65f, 0.28f, 0.00006f, ultra);
-
-            if (ultra > 0.001f)
-            {
-                float3 neb_glow;
-                float neb_trans;
-                eval_volumetric_nebula(ray, travel_z, altitude, t, ultra, vol_neb_steps, neb_glow, neb_trans);
-                float3 clusters = eval_star_clusters(sky_xz_mid, px_x_mid, px_z_mid, fwd_2d, right_2d, ultra);
-                sky_col += slab_stars * (star_hdr * lerp(1.0f, neb_trans, 0.50f * ultra));
-                sky_col += (neb_glow + clusters) * mid_fade;
-            }
-            else
-            {
-                sky_col += slab_stars * star_hdr;
-            }
-
-            color = sky_col;
-        }
-        else
-        {
-            // Mode 0 (default): Sparse 2D Realspace Sheet
-            float sky_height = 760.0f - altitude;
-            float t_sky = sky_height / ray.y;
-            float2 sky_xz = float2(ray.x * t_sky, travel_z + ray.z * t_sky);
-            float px_x = t_sky * pixel_angle;
-            float px_z = px_x / max(ray.y, 0.015f);
-
-            float3 sky_col = float3(0.0002f, 0.0004f, 0.0007f);
-
-            float dust_vis = smoothstep(450.0f, 120.0f, px_z);
-            float dust = fbm3(float3(sky_xz * 0.00055f, 1.7f));
-            sky_col += float3(0.0015f, 0.0032f, 0.0060f) * smoothstep(0.45f, 0.88f, dust) * dust_vis;
-
-            // 3 much sparser star layers on the single 2D plane so the blackness above stays vast and uncrowded.
-            float star_emerge = smoothstep(0.09f, 0.28f, ray.y);
-            float3 stars = eval_star_plane_layer(sky_xz, 440.0f, px_x, px_z, fwd_2d, right_2d,  1.0f, 1.55f, 0.22f, ultra)
-                         + eval_star_plane_layer(sky_xz, 235.0f, px_x, px_z, fwd_2d, right_2d, 17.0f, 0.95f, 0.18f, ultra)
-                         + eval_star_plane_layer(sky_xz, 125.0f, px_x, px_z, fwd_2d, right_2d, 43.0f, 0.58f, 0.15f, ultra);
-
-            if (ultra > 0.001f)
-            {
-                float3 neb_glow;
-                float neb_trans;
-                eval_flat_2d_nebula(sky_xz, px_z, t, ultra, neb_glow, neb_trans);
-                float3 clusters = eval_star_clusters(sky_xz, px_x, px_z, fwd_2d, right_2d, ultra);
-                sky_col += stars * (star_emerge * star_hdr * lerp(1.0f, neb_trans, 0.50f * ultra));
-                sky_col += (neb_glow + clusters) * star_emerge;
-            }
-            else
-            {
-                sky_col += stars * (star_emerge * star_hdr);
-            }
-
-            float sky_haze = 1.0f - exp(-t_sky * 0.00028f);
-            color = lerp(sky_col, horizon_void, sky_haze);
-        }
+        color = eval_realspace_sky(ray, sy, travel_z, altitude, sky_dist, t, ultra, pixel_angle, fwd_2d, right_2d, vol_neb_steps, horizon_void);
     }
 
-    // --- Endless Glittering Emerald-Green Energy Sea Below Horizon (y = 0) ---
-    if (ray.y < -0.0015f)
+    // --- Endless Glittering Emerald-Green Energy Sea (below in Infraspace, overhead in Ultraspace) ---
+    if (sy < -0.0015f)
     {
-        float t_sea = altitude / (-ray.y);
+        float t_sea = altitude / (-sy);
         float2 xz = float2(ray.x * t_sea, travel_z + ray.z * t_sea);
 
         // True lateral (px_x) and foreshortened depth (px_z) pixel footprints for zero moiré.
         float px_x = t_sea * pixel_angle;
-        float px_z = px_x / max(-ray.y, 0.015f);
+        float px_z = px_x / max(-sy, 0.015f);
 
         // 2 ultra-smooth, low-frequency, px_z-filtered ocean current layers (zero waves, zero moiré).
         float c1_vis = smoothstep(260.0f, 65.0f, px_z);
@@ -526,7 +579,7 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
         float sea_tone = c1 * 0.65f + c2 * 0.35f;
 
         // Smooth, noise-free grazing Fresnel sheen for silky liquid luster toward the horizon.
-        float fresnel = pow(1.0f - saturate(-ray.y), 4.0f);
+        float fresnel = pow(1.0f - saturate(-sy), 4.0f);
 
         // 4 well-spaced, px_z-antialiased optical glitter layers spanning foreground to far horizon.
         float glitter = eval_ocean_glitter(xz, t, 110.0f, px_x, px_z, fwd_2d, right_2d,  3.1f) * 1.15f
@@ -549,7 +602,7 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
         float sea_haze = 1.0f - exp(-t_sea * 0.00038f);
         if (ultra > 0.001f)
         {
-            float3 sub_dir = normalize(float3(ray.x * 0.78f, ray.y, ray.z * 0.78f));
+            float3 sub_dir = normalize(float3(ray.x * 0.78f, sy, ray.z * 0.78f));
             float3 vol_accum = float3(0.0f, 0.0f, 0.0f);
             float d_min = 10.0f;
             float d_max = 260.0f;
@@ -569,12 +622,37 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
             sea_col += vol_accum * ultra * (1.0f - sea_haze * 0.65f);
         }
 
-        // Recede quietly into the pitch-black horizon void.
-        color = lerp(sea_col, horizon_void, sea_haze);
+        // Recede quietly into the pitch-black horizon void (and scale by sea_reveal during descent/ascent).
+        color = lerp(sea_col * sea_reveal, horizon_void, sea_haze);
     }
 
     // Whisper-soft breath of emerald-black between the two infinite planes.
-    color += float3(0.015f, 0.08f, 0.04f) * exp(-abs(ray.y) * 32.0f) * 0.04f;
+    color += float3(0.015f, 0.08f, 0.04f) * exp(-abs(ray.y) * 32.0f) * 0.04f * sea_reveal;
+
+    // Blend with 3D Realspace through a vague, wispy singularity aperture (zero cyan ring).
+    if (sing_p > 0.001f)
+    {
+        float ease = smoothstep(0.0f, 0.22f, sing_p);
+        float ap_r = (0.04f + pow(sing_p, 1.9f) * 3.2f) * ease;
+        float r_ang = length(float2(rx, ry));
+        float edge_n = (fbm3(ray * 4.2f + float3(0.0f, 0.0f, sing_p * 1.8f)) - 0.5f) * ap_r * 0.55f;
+        float sing_mask = smoothstep(ap_r * 1.45f, ap_r * 0.30f, r_ang + edge_n);
+        color = lerp(realspace_bg, color, sing_mask);
+    }
+    else if (sing_p < -0.001f)
+    {
+        float es = -sing_p;
+        float ease = smoothstep(0.0f, 0.22f, es);
+        float ap_r = (0.08f + pow(es, 1.15f) * 3.2f) * ease;
+        float r_ang = length(float2(rx, ry));
+        float edge_n = (fbm3(ray * 4.2f + float3(0.0f, 0.0f, es * 1.8f)) - 0.5f) * ap_r * 0.55f;
+        float sing_mask = smoothstep(ap_r * 1.45f, ap_r * 0.30f, r_ang + edge_n);
+        color = lerp(color, realspace_bg, sing_mask);
+    }
+    else if (realspace_mix > 0.001f)
+    {
+        color = lerp(color, realspace_bg, realspace_mix);
+    }
 
     if (ultra > 0.001f)
         return float4(color, 1.0f); // HDR pass: compositeMain applies ACES tonemap + fade

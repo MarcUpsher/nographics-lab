@@ -161,7 +161,9 @@ ParticleVertexOut vertexMain(uint vertex_id : SV_VertexID)
         return out;
 
     Particle p = root.particles[idx];
-    float3 rel = float3(p.pos_age.x, p.pos_age.y - root.params.x, p.pos_age.z);
+    float grid_flip = (root.params.x < 0.0f) ? -1.0f : 1.0f;
+    float altitude  = abs(root.params.x);
+    float3 rel = float3(p.pos_age.x, (p.pos_age.y - altitude) * grid_flip, p.pos_age.z);
 
     float vx = dot(rel, root.cam_right.xyz);
     float vy = dot(rel, root.cam_up.xyz);
@@ -186,7 +188,7 @@ ParticleVertexOut vertexMain(uint vertex_id : SV_VertexID)
     float life_alpha   = sin(saturate(p.pos_age.w) * 3.14159265f);
     float height_fade  = smoothstep(320.0f, 180.0f, p.pos_age.y);
     float dist_fade    = smoothstep(2150.0f, 850.0f, vz) * exp(-vz * 0.00075f);
-    float horizon_fade = smoothstep(-0.07f, -0.22f, rel.y / vz);
+    float horizon_fade = smoothstep(-0.07f, -0.22f, (rel.y * grid_flip) / vz);
     float ultra_mix    = root.params.y;
     float count_norm   = pow(524288.0f / max(float(root.particle_count), 1.0f), 0.38f);
     float dist_scale   = clamp(700.0f / vz, 0.45f, 1.35f);

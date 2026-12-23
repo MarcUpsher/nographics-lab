@@ -23,7 +23,7 @@ namespace {
 
 constexpr uint32 kInitialWidth = 1280;
 constexpr uint32 kInitialHeight = 720;
-constexpr uint32 kStarCount = 60000;
+constexpr uint32 kStarCount = 9000;
 constexpr uint32 kMaxParticleCount = 8388608; // Up to 8M GPU compute particles (256 MB pure VRAM)
 constexpr uint64 kDataHeapSize = 8 * 1024 * 1024;
 constexpr uint64 kTextureHeapSize = 160 * 1024 * 1024;
@@ -99,14 +99,15 @@ void generate_upper_vault_stars(Star* out, uint32 count)
     Rng rng;
     for (uint32 i = 0; i < count; ++i)
     {
-        const float y = rng.range(-0.02f, 1.0f);
+        // Full 360° sparse Realspace sphere matching the starkness of the 2D Realspace sheet.
+        const float y = rng.range(-1.0f, 1.0f);
         const float phi = rng.range(0.0f, 2.0f * kPi);
         const float rxy = sqrtf(fmaxf(0.0f, 1.0f - y * y));
         const float3 dir = v3_norm(v3(rxy * cosf(phi), y, rxy * sinf(phi)));
 
         const float t = rng.next_float();
-        const float bright = 0.14f + powf(t, 5.6f) * 5.2f;
-        const float radius = clampf(0.95f + bright * 0.45f, 0.95f, 4.2f);
+        const float bright = 0.14f + powf(t, 6.2f) * 4.2f;
+        const float radius = clampf(0.95f + bright * 0.42f, 0.95f, 3.6f);
         const float3 col = sample_spectral_color(rng);
 
         out[i].direction_and_size   = {.x = dir.x, .y = dir.y, .z = dir.z, .w = radius};
@@ -220,7 +221,7 @@ int main()
     if (!device) { SDL_DestroyWindow(window); SDL_Quit(); return 1; }
 
     printf("Culture Energy Grid on %s (%u stars)\n", get_device_caps(device).device_name, kStarCount);
-    printf("Controls: Left-drag / WASD look | Scroll/+/- zoom | [ / ] speed | M sky | U ultra | P particles | 1-4 tier | F full | R reset | Esc quit\n");
+    printf("Controls: H/Enter jump | T transect | Drag/WASD look | Scroll/+/- zoom | [ / ] speed | M sky | U ultra | P particles | 1-4 tier | F full | R reset | Esc quit\n");
 
     PSO* grid_pso         = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       0, Format::bgra8_srgb,   "fragmentMain");
     PSO* grid_hdr_pso     = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       0, Format::rgba16_float, "fragmentMain");
@@ -228,12 +229,13 @@ int main()
     PSO* bloom_up_pso     = create_pso(device, BLOOM_VERT_PATH, BLOOM_UP_FRAG_PATH,   1, Format::rgba16_float, "upsampleMain");
     PSO* bloom_comp_pso   = create_pso(device, BLOOM_VERT_PATH, BLOOM_COMP_FRAG_PATH, 0, Format::bgra8_srgb,   "compositeMain");
     PSO* stars_pso        = create_pso(device, STARS_VERT_PATH, STARS_FRAG_PATH,      1, Format::bgra8_srgb,   "fragmentMain");
+    PSO* stars_hdr_pso    = create_pso(device, STARS_VERT_PATH, STARS_FRAG_PATH,      1, Format::rgba16_float, "fragmentMain");
     PSO* particle_cs_pso  = create_comp_pso(device, PART_COMP_PATH, "computeMain");
     PSO* particle_gfx_pso = create_pso(device, PART_VERT_PATH,  PART_FRAG_PATH,       1, Format::rgba16_float, "fragmentMain");
-    if (!grid_pso || !grid_hdr_pso || !bloom_down_pso || !bloom_up_pso || !bloom_comp_pso || !stars_pso || !particle_cs_pso || !particle_gfx_pso)
+    if (!grid_pso || !grid_hdr_pso || !bloom_down_pso || !bloom_up_pso || !bloom_comp_pso || !stars_pso || !stars_hdr_pso || !particle_cs_pso || !particle_gfx_pso)
     {
         destroy_pso(particle_gfx_pso); destroy_pso(particle_cs_pso);
-        destroy_pso(stars_pso); destroy_pso(bloom_comp_pso); destroy_pso(bloom_up_pso);
+        destroy_pso(stars_hdr_pso); destroy_pso(stars_pso); destroy_pso(bloom_comp_pso); destroy_pso(bloom_up_pso);
         destroy_pso(bloom_down_pso); destroy_pso(grid_hdr_pso); destroy_pso(grid_pso);
         destroy_device(device); SDL_DestroyWindow(window); SDL_Quit();
         return 1;
@@ -280,7 +282,6 @@ int main()
     float fov_deg = 90.0f;
     float target_fov_deg = 90.0f;
     float speed = 1200.0f;
-    bool launch_ramp = true;
     float travel_z = 0.0f;
     bool sky_3d_slab = false;
     bool ultra_mode = true;
@@ -289,6 +290,20 @@ int main()
     float ultra_mix = 1.0f;
     bool dragging = false;
     bool fullscreen = true;
+
+    // 6-phase Culture transition: start in sparse 3D Realspace, auto-jump after a random 5-14s delay.
+    enum class HyperPhase { Realspace, Singularity, Descending, Hyperspace, Ascending, Transecting };
+    HyperPhase phase = HyperPhase::Realspace;
+    float phase_time = 0.0f;
+    float drift_pause = 0.0f;
+    float ascend_start_pitch = 0.0f;
+    bool in_ultraspace = false;
+    float transect_start_pitch = 0.0f;
+    float transect_dir = 1.0f;
+    bool transect_flipped = false;
+    Rng auto_rng{.state = uint32(SDL_GetTicksNS() ^ 0x9E3779B9u) | 1u};
+    const float auto_jump_delay = 1.8f + auto_rng.range(5.0f, 14.0f);
+    bool auto_jump_pending = true;
 
     SDL_ShowWindow(window);
     Uint64 prev_ticks = SDL_GetTicks();
@@ -335,11 +350,11 @@ int main()
                 break;
             case SDL_EVENT_KEY_DOWN:
                 if (event.key.key == SDLK_ESCAPE) running = false;
-                else if (event.key.key == SDLK_LEFTBRACKET) { launch_ramp = false; speed = clampf(speed - 100.0f, 60.0f, 2400.0f); }
-                else if (event.key.key == SDLK_RIGHTBRACKET) { launch_ramp = false; speed = clampf(speed + 100.0f, 60.0f, 2400.0f); }
+                else if (event.key.key == SDLK_LEFTBRACKET) speed = clampf(speed - 100.0f, 60.0f, 2400.0f);
+                else if (event.key.key == SDLK_RIGHTBRACKET) speed = clampf(speed + 100.0f, 60.0f, 2400.0f);
                 else if (event.key.key == SDLK_EQUALS || event.key.key == SDLK_KP_PLUS) target_fov_deg = clampf(target_fov_deg - 5.0f, 20.0f, 110.0f);
                 else if (event.key.key == SDLK_MINUS || event.key.key == SDLK_KP_MINUS) target_fov_deg = clampf(target_fov_deg + 5.0f, 20.0f, 110.0f);
-                else if (event.key.key == SDLK_R) { yaw = 0.0f; pitch = 0.0f; yaw_vel = 0.0f; pitch_vel = 0.0f; target_fov_deg = 90.0f; speed = 1200.0f; launch_ramp = false; }
+                else if (event.key.key == SDLK_R) { yaw = 0.0f; pitch = 0.0f; yaw_vel = 0.0f; pitch_vel = 0.0f; target_fov_deg = 90.0f; speed = 1200.0f; }
                 else if (event.key.key == SDLK_M)
                 {
                     sky_3d_slab = !sky_3d_slab;
@@ -375,6 +390,35 @@ int main()
                            stress_tier + 1, tier.name, double(tier.particles) / 1e6, double(tier.particles) * 6.0 / 1e6,
                            int(tier.grid_steps), int(tier.neb_steps));
                 }
+                else if (event.key.key == SDLK_H || event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER)
+                {
+                    if (phase == HyperPhase::Realspace)
+                    {
+                        auto_jump_pending = false;
+                        phase = HyperPhase::Singularity;
+                        phase_time = 0.0f;
+                        printf("Entering hyperspace...\n");
+                    }
+                    else if (phase == HyperPhase::Hyperspace || phase == HyperPhase::Descending)
+                    {
+                        ascend_start_pitch = pitch;
+                        phase = HyperPhase::Ascending;
+                        phase_time = 0.0f;
+                        printf("Ascending to Realspace...\n");
+                    }
+                }
+                else if (event.key.key == SDLK_T)
+                {
+                    if (phase == HyperPhase::Hyperspace || phase == HyperPhase::Descending)
+                    {
+                        transect_start_pitch = pitch;
+                        transect_dir = in_ultraspace ? -1.0f : 1.0f;
+                        transect_flipped = false;
+                        phase = HyperPhase::Transecting;
+                        phase_time = 0.0f;
+                        printf("Transecting through Realspace to %s...\n", in_ultraspace ? "Infraspace" : "Ultraspace");
+                    }
+                }
                 else if (event.key.key == SDLK_F || event.key.key == SDLK_F11) { fullscreen = !fullscreen; SDL_SetWindowFullscreen(window, fullscreen); }
                 break;
             default:
@@ -397,26 +441,189 @@ int main()
         pitch_vel *= damp;
         fov_deg += (target_fov_deg - fov_deg) * (1.0f - expf(-dt * 8.0f));
 
+        // Serene slow drift while idle in 3D Realspace (with a calm pause after ascending).
+        if (drift_pause > 0.0f)
+            drift_pause = fmaxf(0.0f, drift_pause - dt);
+        if (!dragging && phase == HyperPhase::Realspace && drift_pause < 1.5f)
+        {
+            const float dg = clampf((1.5f - drift_pause) / 1.5f, 0.0f, 1.0f);
+            const float ease = dg * dg * (3.0f - 2.0f * dg);
+            yaw += dt * 0.018f * ease;
+            pitch += sinf(elapsed * 0.06f) * dt * 0.006f * ease;
+        }
+
+        // One-shot randomized auto-jump from Realspace into Infraspace.
+        if (auto_jump_pending && phase == HyperPhase::Realspace && elapsed >= auto_jump_delay)
+        {
+            auto_jump_pending = false;
+            phase = HyperPhase::Singularity;
+            phase_time = 0.0f;
+            printf("Entering hyperspace...\n");
+        }
+
         // Smooth ~2s ramp between lightweight Base mode and GPU-heavy Ultra mode.
         const float target_ultra = ultra_mode ? 1.0f : 0.0f;
         ultra_mix += (target_ultra - ultra_mix) * (1.0f - expf(-dt * 1.8f));
         if (!ultra_mode && ultra_mix < 0.001f)
             ultra_mix = 0.0f;
 
-        // Smooth 5-second launch acceleration from a slow glide (65) up to cruise speed (440).
+        // 5-phase Culture transition state machine.
+        auto smoothstepf = [](float e0, float e1, float x) {
+            const float t = clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+        phase_time += dt;
         float current_speed = speed;
-        if (launch_ramp)
+        float altitude = 380.0f;
+        float sky_dist = 380.0f;
+        float realspace_mix = 0.0f;
+        float singularity_p = 0.0f;
+        float sea_reveal = 1.0f;
+        float particle_vis = 1.0f;
+        float fov_kick = 0.0f;
+
+        if (phase == HyperPhase::Realspace)
         {
-            const float r = clampf((elapsed - 0.6f) / 5.0f, 0.0f, 1.0f);
-            const float ease = r * r * (3.0f - 2.0f * r);
-            current_speed = 65.0f + (speed - 65.0f) * ease;
-            if (r >= 1.0f)
-                launch_ramp = false;
+            altitude = 1150.0f;
+            sky_dist = 110.0f;
+            realspace_mix = 1.0f;
+            singularity_p = 0.0f;
+            sea_reveal = 0.0f;
+            current_speed = 0.0f;
+            particle_vis = 0.0f;
+        }
+        else if (phase == HyperPhase::Singularity)
+        {
+            altitude = 1150.0f;
+            sky_dist = 110.0f;
+            realspace_mix = 1.0f;
+            particle_vis = 0.0f;
+            if (phase_time < 1.0f)
+            {
+                pitch *= expf(-dt * 4.0f);
+                pitch_vel = 0.0f;
+                singularity_p = 0.0f;
+                sea_reveal = 0.0f;
+                current_speed = 0.0f;
+            }
+            else
+            {
+                singularity_p = clampf((phase_time - 1.0f) / 1.75f, 0.0f, 1.0f);
+                realspace_mix = 1.0f - smoothstepf(0.50f, 1.0f, singularity_p);
+                sea_reveal = 0.65f * smoothstepf(0.15f, 1.0f, singularity_p);
+                current_speed = 360.0f * powf(singularity_p, 1.35f);
+                const float early_t = clampf((singularity_p - 0.45f) / 0.55f, 0.0f, 1.0f);
+                const float early_drop = early_t * early_t;
+                altitude = 1150.0f - 170.0f * early_drop;
+                sky_dist = 110.0f + 45.0f * early_drop;
+                fov_kick = 10.0f * powf(singularity_p, 1.5f);
+                if (phase_time >= 2.75f)
+                {
+                    phase = HyperPhase::Descending;
+                    phase_time = 0.0f;
+                }
+            }
+        }
+        else if (phase == HyperPhase::Descending)
+        {
+            const float p = clampf(phase_time / 3.8f, 0.0f, 1.0f);
+            const float ease = 1.0f - powf(1.0f - p, 2.2f);
+            altitude = 980.0f + (380.0f - 980.0f) * ease;
+            sky_dist = 155.0f + (380.0f - 155.0f) * ease;
+            realspace_mix = 0.0f;
+            singularity_p = 0.0f;
+            sea_reveal = 0.65f + 0.35f * smoothstepf(0.0f, 0.35f, p);
+            current_speed = 360.0f + (speed - 360.0f) * powf(p, 1.05f);
+            fov_kick = 10.0f * (1.0f - smoothstepf(0.0f, 0.50f, p));
+            particle_vis = smoothstepf(0.18f, 0.78f, p);
+            if (p >= 1.0f)
+            {
+                phase = HyperPhase::Hyperspace;
+                phase_time = 0.0f;
+            }
+        }
+        else if (phase == HyperPhase::Hyperspace)
+        {
+            altitude = 380.0f + sinf(elapsed * 0.35f) * 2.0f;
+            sky_dist = 380.0f;
+            realspace_mix = 0.0f;
+            singularity_p = 0.0f;
+            sea_reveal = 1.0f;
+            current_speed = speed;
+            particle_vis = 1.0f;
+        }
+        else if (phase == HyperPhase::Ascending)
+        {
+            const float p = clampf(phase_time / 4.4f, 0.0f, 1.0f);
+            const float ease = p * p * (3.0f - 2.0f * p);
+            const float cur_flip = in_ultraspace ? -1.0f : 1.0f;
+            const float pitch_t = smoothstepf(0.0f, 0.60f, p);
+            pitch = ascend_start_pitch + (0.58f * cur_flip - ascend_start_pitch) * pitch_t;
+            pitch_vel = 0.0f;
+
+            altitude = 380.0f + (1150.0f - 380.0f) * ease;
+            sky_dist = 380.0f + (175.0f - 380.0f) * ease;
+            sea_reveal = 1.0f - smoothstepf(0.15f, 0.65f, p);
+            particle_vis = 1.0f - smoothstepf(0.0f, 0.40f, p);
+            current_speed = 40.0f + (speed - 40.0f) * powf(1.0f - p, 2.2f);
+
+            const float es = clampf((p - 0.25f) / 0.75f, 0.0f, 1.0f);
+            singularity_p = (es > 0.001f) ? -es : 0.0f;
+            realspace_mix = (es > 0.001f) ? 1.0f : 0.0f;
+
+            if (p >= 1.0f)
+            {
+                phase = HyperPhase::Realspace;
+                phase_time = 0.0f;
+                singularity_p = 0.0f;
+                realspace_mix = 1.0f;
+                drift_pause = 3.5f;
+            }
+        }
+        else // HyperPhase::Transecting: slice continuously through the single 2D Realspace plane between Infraspace and Ultraspace!
+        {
+            const float p = clampf(phase_time / 5.0f, 0.0f, 1.0f);
+            const float s = p * p * (3.0f - 2.0f * p);
+            const float signed_y = -380.0f + 760.0f * s;
+            sky_dist = fmaxf(fabsf(signed_y), 2.5f);
+
+            const float pitch_wave = sinf(p * 2.0f * kPi);
+            pitch = transect_start_pitch * (1.0f - smoothstepf(0.0f, 0.30f, p)) + (0.16f * transect_dir) * pitch_wave;
+            pitch_vel = 0.0f;
+
+            current_speed = speed;
+            singularity_p = 0.0f;
+            realspace_mix = 0.0f;
+
+            if (p < 0.50f)
+            {
+                const float u = p * 2.0f;
+                altitude = 380.0f + (1050.0f - 380.0f) * smoothstepf(0.0f, 1.0f, u);
+                sea_reveal = 1.0f - smoothstepf(0.30f, 0.94f, u);
+                particle_vis = 1.0f - smoothstepf(0.0f, 0.60f, u);
+            }
+            else
+            {
+                if (!transect_flipped)
+                {
+                    in_ultraspace = !in_ultraspace;
+                    transect_flipped = true;
+                }
+                const float d = (p - 0.50f) * 2.0f;
+                altitude = 1050.0f + (380.0f - 1050.0f) * smoothstepf(0.0f, 1.0f, d);
+                sea_reveal = smoothstepf(0.06f, 0.70f, d);
+                particle_vis = smoothstepf(0.35f, 0.90f, d);
+            }
+
+            if (p >= 1.0f)
+            {
+                phase = HyperPhase::Hyperspace;
+                phase_time = 0.0f;
+            }
         }
 
         // Hurtling steadily forward high above the vast, glittering emerald energy sea (zero roll!).
         travel_z += dt * current_speed;
-        const float altitude = 380.0f + sinf(elapsed * 0.35f) * 2.0f;
 
         // Smooth 1.8s launch fade-in from pure black.
         const float f = clampf((elapsed - 0.15f) / 1.8f, 0.0f, 1.0f);
@@ -440,18 +647,21 @@ int main()
         const SwapchainFrame frame = acquire(cmd);
         if (!frame.render_view) { end_commands(cmd); continue; }
 
+        const float grid_flip = in_ultraspace ? -1.0f : 1.0f;
+        const float render_tan_half_fov = tanf(clampf(fov_deg + fov_kick, 20.0f, 125.0f) * 0.5f * kDegToRad);
         const float view_w = float(frame.extent.x);
         const float view_h = float(frame.extent.y);
         const GpuCpuRange<GridRoot> root = frame_data.allocate_root<GridRoot>();
         *root.cpu = {
             .stars        = star_mem.gpu,
             .star_count   = kStarCount,
-            .tan_half_fov = tanf(fov_deg * 0.5f * kDegToRad),
+            .tan_half_fov = render_tan_half_fov,
             .cam_right    = {.x = cam_right.x,   .y = cam_right.y,   .z = cam_right.z,   .w = view_w / view_h},
             .cam_up       = {.x = cam_up.x,      .y = cam_up.y,      .z = cam_up.z,      .w = view_w},
             .cam_forward  = {.x = cam_forward.x, .y = cam_forward.y, .z = cam_forward.z, .w = view_h},
             .sim_params   = {.x = travel_z,      .y = elapsed,                  .z = altitude,                 .w = fade},
             .gal_up       = {.x = ultra_mix,     .y = kTiers[stress_tier].grid_steps, .z = kTiers[stress_tier].neb_steps, .w = sky_3d_slab ? 1.0f : 0.0f},
+            .transition   = {.x = realspace_mix, .y = singularity_p,                  .z = sea_reveal,                     .w = sky_dist * grid_flip},
         };
 
         if (ultra_mix <= 0.001f)
@@ -466,6 +676,11 @@ int main()
             });
             bind_pso(cmd, grid_pso);
             draw(cmd, root.gpu, 3);
+            if (realspace_mix > 0.001f)
+            {
+                bind_pso(cmd, stars_pso);
+                draw(cmd, root.gpu, kStarCount * 6);
+            }
             end_render_pass(cmd);
         }
         else
@@ -513,27 +728,31 @@ int main()
             }
 
             // Dispatch GPU compute update in pure VRAM (initializes all 8M once so tier bumps never hitch).
+            const float active_part_mix = ultra_mix * particle_vis;
             const uint32 active_particles = kTiers[stress_tier].particles;
-            const uint32 dispatch_particles = particles_initialized ? active_particles : kMaxParticleCount;
             const GpuCpuRange<ParticleRoot> p_root = frame_data.allocate_root<ParticleRoot>();
-            *p_root.cpu = {
-                .particles      = reinterpret_cast<Particle*>(particle_heap.range.gpu),
-                .particle_count = dispatch_particles,
-                .tan_half_fov   = tanf(fov_deg * 0.5f * kDegToRad),
-                .cam_right      = {.x = cam_right.x,   .y = cam_right.y,   .z = cam_right.z,   .w = view_w / view_h},
-                .cam_up         = {.x = cam_up.x,      .y = cam_up.y,      .z = cam_up.z,      .w = view_w},
-                .cam_forward    = {.x = cam_forward.x, .y = cam_forward.y, .z = cam_forward.z, .w = view_h},
-                .sim            = {.x = dt,            .y = elapsed,       .z = current_speed, .w = particles_initialized ? 0.0f : 1.0f},
-                .params         = {.x = altitude,      .y = ultra_mix,     .z = travel_z,      .w = float(particle_style)},
-            };
-            particles_initialized = true;
+            if (active_part_mix > 0.001f)
+            {
+                const uint32 dispatch_particles = particles_initialized ? active_particles : kMaxParticleCount;
+                *p_root.cpu = {
+                    .particles      = reinterpret_cast<Particle*>(particle_heap.range.gpu),
+                    .particle_count = dispatch_particles,
+                    .tan_half_fov   = render_tan_half_fov,
+                    .cam_right      = {.x = cam_right.x,   .y = cam_right.y,   .z = cam_right.z,   .w = view_w / view_h},
+                    .cam_up         = {.x = cam_up.x,      .y = cam_up.y,      .z = cam_up.z,      .w = view_w},
+                    .cam_forward    = {.x = cam_forward.x, .y = cam_forward.y, .z = cam_forward.z, .w = view_h},
+                    .sim            = {.x = dt,            .y = elapsed,       .z = current_speed, .w = particles_initialized ? 0.0f : 1.0f},
+                    .params         = {.x = altitude * grid_flip, .y = active_part_mix, .z = travel_z, .w = float(particle_style)},
+                };
+                particles_initialized = true;
 
-            barrier(cmd, Stage::vertex, Access::shader_read, Stage::compute, Access::shader_write);
-            bind_pso(cmd, particle_cs_pso);
-            dispatch(cmd, p_root.gpu, {.x = dispatch_particles / 256, .y = 1, .z = 1});
-            barrier(cmd, Stage::compute, Access::shader_write, Stage::vertex, Access::shader_read);
+                barrier(cmd, Stage::vertex, Access::shader_read, Stage::compute, Access::shader_write);
+                bind_pso(cmd, particle_cs_pso);
+                dispatch(cmd, p_root.gpu, {.x = dispatch_particles / 256, .y = 1, .z = 1});
+                barrier(cmd, Stage::compute, Access::shader_write, Stage::vertex, Access::shader_read);
+            }
 
-            // Pass 1: HDR scene render (volumetric grid depth + active additive HDR sparks).
+            // Pass 1: HDR scene render (volumetric grid depth + Realspace stars + active additive HDR sparks).
             barrier(cmd, Stage::fragment, Access::shader_read, Stage::color_output, Access::color_write);
             begin_render_pass(cmd, {
                 .colors = {{
@@ -544,8 +763,16 @@ int main()
             });
             bind_pso(cmd, grid_hdr_pso);
             draw(cmd, root.gpu, 3);
-            bind_pso(cmd, particle_gfx_pso);
-            draw(cmd, p_root.gpu, active_particles * 6);
+            if (realspace_mix > 0.001f)
+            {
+                bind_pso(cmd, stars_hdr_pso);
+                draw(cmd, root.gpu, kStarCount * 6);
+            }
+            if (active_part_mix > 0.001f)
+            {
+                bind_pso(cmd, particle_gfx_pso);
+                draw(cmd, p_root.gpu, active_particles * 6);
+            }
             end_render_pass(cmd);
 
             set_texture_descriptor_heap(cmd, tex_desc_heap);
@@ -652,6 +879,7 @@ int main()
     destroy_timeline_semaphore(completion.semaphore);
     destroy_pso(particle_gfx_pso);
     destroy_pso(particle_cs_pso);
+    destroy_pso(stars_hdr_pso);
     destroy_pso(stars_pso);
     destroy_pso(bloom_comp_pso);
     destroy_pso(bloom_up_pso);

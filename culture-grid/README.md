@@ -18,6 +18,8 @@ cmake --build build
 
 | Input | Action |
 | --- | --- |
+| **`H` / `Enter`** | Jump between 3D Realspace and Hyperspace (singularity breach + descent / ascent) |
+| **`T`** | Transect straight through Realspace between **Infraspace** (grid below) and **Ultraspace** (grid overhead) |
 | **Left-drag / WASD / Arrows** | Look around freely |
 | **Scroll / `+` / `-`** | Zoom FOV (`20°` – `110°`, default `90°`) |
 | **`[` / `]`** | Decrease / increase cruise speed (`60` – `2400`, default `1200`) |

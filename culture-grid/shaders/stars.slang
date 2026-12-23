@@ -33,10 +33,11 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     Star s = root.stars[star_idx];
     float3 dir = s.direction_and_size.xyz;
 
-    // Mask cleanly above the emerald horizon (zero stars over the sea!).
-    float sky_mask = smoothstep(0.002f, 0.055f, dir.y);
-    float fade = root.sim_params.w;
-    float vis = sky_mask * fade;
+    float realspace_mix = root.transition.x;
+    float sing_p        = root.transition.y;
+    float ultra         = root.gal_up.x;
+    float fade          = (ultra > 0.001f) ? 1.0f : root.sim_params.w;
+    float vis           = realspace_mix * fade;
     if (vis <= 0.001f)
         return out;
 
@@ -46,11 +47,42 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     if (vz <= 0.001f)
         return out;
 
+    float rx = vx / vz;
+    float ry = vy / vz;
+    float lens_vis = 1.0f;
+
+    // Quick Culture singularity breach: part 3D stars smoothly around the growing aperture.
+    if (sing_p > 0.001f)
+    {
+        float ease = smoothstep(0.0f, 0.22f, sing_p);
+        float ap_r = (0.04f + pow(sing_p, 1.9f) * 3.2f) * ease;
+        float rush = pow(sing_p, 1.65f) * 1.35f;
+        float2 rp = float2(rx, ry) * (1.0f + rush);
+        float r = length(rp);
+        float r_new = sqrt(r * r + ap_r * ap_r * 0.85f);
+        float swirl = sin(sing_p * 3.1415926f) * 0.28f * exp(-r / max(ap_r * 1.3f, 0.14f));
+        float cs = cos(swirl), sn = sin(swirl);
+        float2 rot_rp = float2(cs * rp.x - sn * rp.y, sn * rp.x + cs * rp.y);
+        float scale = r_new / max(r, 1e-4f);
+        rx = rot_rp.x * scale;
+        ry = rot_rp.y * scale;
+
+        float occlude = smoothstep(ap_r * 0.72f, ap_r * 1.05f, r_new);
+        lens_vis = lerp(1.0f, occlude, ease);
+    }
+    else if (sing_p < -0.001f)
+    {
+        float es = -sing_p;
+        float ease = smoothstep(0.0f, 0.22f, es);
+        float ap_r = (0.08f + pow(es, 1.15f) * 3.2f) * ease;
+        lens_vis = smoothstep(ap_r * 1.15f, ap_r * 0.45f, length(float2(rx, ry))) * ease;
+    }
+
     float aspect = root.cam_right.w;
     float2 half_vp = float2(root.cam_up.w, root.cam_forward.w) * 0.5f;
 
-    float ndc_x =  (vx / vz) / (root.tan_half_fov * aspect);
-    float ndc_y = -(vy / vz) /  root.tan_half_fov;
+    float ndc_x =  rx / (root.tan_half_fov * aspect);
+    float ndc_y = -ry /  root.tan_half_fov;
     if (abs(ndc_x) > 1.25f || abs(ndc_y) > 1.25f)
         return out;
 
@@ -72,7 +104,7 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     out.offset_px    = q * pixel_radius;
     out.pixel_radius = pixel_radius;
     out.color        = s.color_and_brightness.rgb;
-    out.brightness   = s.color_and_brightness.w * vis;
+    out.brightness   = s.color_and_brightness.w * vis * lens_vis;
     return out;
 }
 

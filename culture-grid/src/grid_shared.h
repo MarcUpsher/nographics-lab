@@ -23,6 +23,7 @@ struct GridRoot
 
     float4 sim_params;    // x = travel_z, y = time_sec, z = altitude, w = fade [0..1]
     float4 gal_up;        // x = ultra_mix [0..1], y = vol_grid_steps, z = vol_neb_steps, w = sky_3d_slab (0 or 1)
+    float4 transition;    // x = realspace_mix [0..1], y = singularity_p (>0 entry, <0 exit), z = sea_reveal [0..1], w = signed sky_dist (<0 = Ultraspace)
 };
 
 struct BloomRoot
@@ -54,12 +55,12 @@ struct ParticleRoot
     float4 cam_forward;  // xyz = camera forward, w = view_h
 
     float4 sim;          // x = dt, y = time_sec, z = speed, w = init_flag (1.0 on first Ultra frame)
-    float4 params;       // x = altitude, y = ultra_mix, z = travel_z, w = particle_style (0 = Mist, 1 = Shimmer, 2 = Aurora)
+    float4 params;       // x = signed altitude (<0 = Ultraspace), y = ultra_mix, z = travel_z, w = particle_style (0 = Mist, 1 = Shimmer, 2 = Aurora)
 };
 
 #if !defined(__SLANG__)
 static_assert(sizeof(Star) == 32);
-static_assert(sizeof(GridRoot) == 96);
+static_assert(sizeof(GridRoot) == 112);
 static_assert(sizeof(BloomRoot) == 32);
 static_assert(sizeof(Particle) == 32);
 static_assert(sizeof(ParticleRoot) == 96);
