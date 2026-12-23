@@ -54,7 +54,7 @@ struct ParticleRoot
     float4 cam_forward;  // xyz = camera forward, w = view_h
 
     float4 sim;          // x = dt, y = time_sec, z = speed, w = init_flag (1.0 on first Ultra frame)
-    float4 params;       // x = altitude, y = ultra_mix, z = travel_z, w = 0.0
+    float4 params;       // x = altitude, y = ultra_mix, z = travel_z, w = particle_style (0 = Mist, 1 = Shimmer, 2 = Aurora)
 };
 
 #if !defined(__SLANG__)

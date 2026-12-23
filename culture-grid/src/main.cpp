@@ -37,11 +37,17 @@ struct StressTier
     float  neb_steps;
 };
 
+constexpr const char* kParticleStyleNames[3] = {
+    "Luminous Diamond Mist",
+    "Low Surface Shimmer",
+    "Coherent Aurora Currents",
+};
+
 constexpr StressTier kTiers[4] = {
-    {"ULTRA",     1048576u, 24.0f, 28.0f}, // 1M particles,  6.3M verts/frame
-    {"EXTREME",   2097152u, 40.0f, 44.0f}, // 2M particles, 12.6M verts/frame
-    {"OVERDRIVE", 4194304u, 56.0f, 64.0f}, // 4M particles, 25.2M verts/frame
-    {"MELTDOWN",  8388608u, 80.0f, 96.0f}, // 8M particles, 50.3M verts/frame
+    {"ULTRA",      524288u, 24.0f, 28.0f}, // 512K particles,  3.1M verts/frame
+    {"EXTREME",   2097152u, 40.0f, 44.0f}, //   2M particles, 12.6M verts/frame
+    {"OVERDRIVE", 4194304u, 56.0f, 64.0f}, //   4M particles, 25.2M verts/frame
+    {"MELTDOWN",  8388608u, 80.0f, 96.0f}, //   8M particles, 50.3M verts/frame
 };
 
 constexpr float kPi = 3.14159265358979323846f;
@@ -152,7 +158,7 @@ void log_gpu_error(const char* message, bool /*is_warning*/) noexcept
     fprintf(stderr, "[NoGraphicsAPI] %s\n", message);
 }
 
-PSO* create_pso(Device* device, const char* vert_path, const char* frag_path, bool additive,
+PSO* create_pso(Device* device, const char* vert_path, const char* frag_path, int blend_mode,
                 Format target_format = Format::bgra8_srgb, const char* frag_entry = "fragmentMain")
 {
     const Span<byte> vert = read_file(vert_path);
@@ -160,11 +166,17 @@ PSO* create_pso(Device* device, const char* vert_path, const char* frag_path, bo
     if (!vert.data || !frag.data) { free(vert.data); free(frag.data); return nullptr; }
 
     BlendState blend{};
-    if (additive)
+    if (blend_mode == 1)
     {
         blend.enabled = true;
         blend.color = {.source = BlendFactor::one, .destination = BlendFactor::one, .operation = BlendOp::add};
         blend.alpha = {.source = BlendFactor::one, .destination = BlendFactor::one, .operation = BlendOp::add};
+    }
+    else if (blend_mode == 2)
+    {
+        blend.enabled = true;
+        blend.color = {.source = BlendFactor::source_alpha, .destination = BlendFactor::one_minus_source_alpha, .operation = BlendOp::add};
+        blend.alpha = {.source = BlendFactor::one,          .destination = BlendFactor::one_minus_source_alpha, .operation = BlendOp::add};
     }
 
     PSO* pso = create_graphics_pso(device, {
@@ -208,16 +220,16 @@ int main()
     if (!device) { SDL_DestroyWindow(window); SDL_Quit(); return 1; }
 
     printf("Culture Energy Grid on %s (%u stars)\n", get_device_caps(device).device_name, kStarCount);
-    printf("Controls: Left-drag / WASD look | Scroll/+/- zoom | [ / ] speed | M sky mode | U ultra | 1-4 stress tier | F fullscreen | R reset | Esc quit\n");
+    printf("Controls: Left-drag / WASD look | Scroll/+/- zoom | [ / ] speed | M sky | U ultra | P particles | 1-4 tier | F full | R reset | Esc quit\n");
 
-    PSO* grid_pso       = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       false, Format::bgra8_srgb,   "fragmentMain");
-    PSO* grid_hdr_pso   = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       false, Format::rgba16_float, "fragmentMain");
-    PSO* bloom_down_pso = create_pso(device, BLOOM_VERT_PATH, BLOOM_DOWN_FRAG_PATH, false, Format::rgba16_float, "downsampleMain");
-    PSO* bloom_up_pso   = create_pso(device, BLOOM_VERT_PATH, BLOOM_UP_FRAG_PATH,   true,  Format::rgba16_float, "upsampleMain");
-    PSO* bloom_comp_pso   = create_pso(device, BLOOM_VERT_PATH, BLOOM_COMP_FRAG_PATH, false, Format::bgra8_srgb,   "compositeMain");
-    PSO* stars_pso        = create_pso(device, STARS_VERT_PATH, STARS_FRAG_PATH,      true,  Format::bgra8_srgb,   "fragmentMain");
+    PSO* grid_pso         = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       0, Format::bgra8_srgb,   "fragmentMain");
+    PSO* grid_hdr_pso     = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       0, Format::rgba16_float, "fragmentMain");
+    PSO* bloom_down_pso   = create_pso(device, BLOOM_VERT_PATH, BLOOM_DOWN_FRAG_PATH, 0, Format::rgba16_float, "downsampleMain");
+    PSO* bloom_up_pso     = create_pso(device, BLOOM_VERT_PATH, BLOOM_UP_FRAG_PATH,   1, Format::rgba16_float, "upsampleMain");
+    PSO* bloom_comp_pso   = create_pso(device, BLOOM_VERT_PATH, BLOOM_COMP_FRAG_PATH, 0, Format::bgra8_srgb,   "compositeMain");
+    PSO* stars_pso        = create_pso(device, STARS_VERT_PATH, STARS_FRAG_PATH,      1, Format::bgra8_srgb,   "fragmentMain");
     PSO* particle_cs_pso  = create_comp_pso(device, PART_COMP_PATH, "computeMain");
-    PSO* particle_gfx_pso = create_pso(device, PART_VERT_PATH,  PART_FRAG_PATH,       true,  Format::rgba16_float, "fragmentMain");
+    PSO* particle_gfx_pso = create_pso(device, PART_VERT_PATH,  PART_FRAG_PATH,       1, Format::rgba16_float, "fragmentMain");
     if (!grid_pso || !grid_hdr_pso || !bloom_down_pso || !bloom_up_pso || !bloom_comp_pso || !stars_pso || !particle_cs_pso || !particle_gfx_pso)
     {
         destroy_pso(particle_gfx_pso); destroy_pso(particle_cs_pso);
@@ -267,12 +279,14 @@ int main()
     float pitch_vel = 0.0f;
     float fov_deg = 90.0f;
     float target_fov_deg = 90.0f;
-    float speed = 440.0f;
+    float speed = 1200.0f;
+    bool launch_ramp = true;
     float travel_z = 0.0f;
     bool sky_3d_slab = false;
-    bool ultra_mode = false;
+    bool ultra_mode = true;
     int stress_tier = 0;
-    float ultra_mix = 0.0f;
+    int particle_style = 0;
+    float ultra_mix = 1.0f;
     bool dragging = false;
     bool fullscreen = true;
 
@@ -321,11 +335,11 @@ int main()
                 break;
             case SDL_EVENT_KEY_DOWN:
                 if (event.key.key == SDLK_ESCAPE) running = false;
-                else if (event.key.key == SDLK_LEFTBRACKET) speed = clampf(speed - 60.0f, 80.0f, 1400.0f);
-                else if (event.key.key == SDLK_RIGHTBRACKET) speed = clampf(speed + 60.0f, 80.0f, 1400.0f);
+                else if (event.key.key == SDLK_LEFTBRACKET) { launch_ramp = false; speed = clampf(speed - 100.0f, 60.0f, 2400.0f); }
+                else if (event.key.key == SDLK_RIGHTBRACKET) { launch_ramp = false; speed = clampf(speed + 100.0f, 60.0f, 2400.0f); }
                 else if (event.key.key == SDLK_EQUALS || event.key.key == SDLK_KP_PLUS) target_fov_deg = clampf(target_fov_deg - 5.0f, 20.0f, 110.0f);
                 else if (event.key.key == SDLK_MINUS || event.key.key == SDLK_KP_MINUS) target_fov_deg = clampf(target_fov_deg + 5.0f, 20.0f, 110.0f);
-                else if (event.key.key == SDLK_R) { yaw = 0.0f; pitch = 0.0f; yaw_vel = 0.0f; pitch_vel = 0.0f; target_fov_deg = 90.0f; speed = 440.0f; }
+                else if (event.key.key == SDLK_R) { yaw = 0.0f; pitch = 0.0f; yaw_vel = 0.0f; pitch_vel = 0.0f; target_fov_deg = 90.0f; speed = 1200.0f; launch_ramp = false; }
                 else if (event.key.key == SDLK_M)
                 {
                     sky_3d_slab = !sky_3d_slab;
@@ -341,6 +355,13 @@ int main()
                                int(tier.grid_steps), int(tier.neb_steps));
                     else
                         printf("Render mode: BASE\n");
+                }
+                else if (event.key.key == SDLK_P)
+                {
+                    particle_style = (particle_style + 1) % 3;
+                    ultra_mode = true;
+                    particles_initialized = false;
+                    printf("Particle style %d/3: %s\n", particle_style + 1, kParticleStyleNames[particle_style]);
                 }
                 else if (event.key.key == SDLK_1 || event.key.key == SDLK_2 || event.key.key == SDLK_3 || event.key.key == SDLK_4)
                 {
@@ -382,8 +403,19 @@ int main()
         if (!ultra_mode && ultra_mix < 0.001f)
             ultra_mix = 0.0f;
 
+        // Smooth 5-second launch acceleration from a slow glide (65) up to cruise speed (440).
+        float current_speed = speed;
+        if (launch_ramp)
+        {
+            const float r = clampf((elapsed - 0.6f) / 5.0f, 0.0f, 1.0f);
+            const float ease = r * r * (3.0f - 2.0f * r);
+            current_speed = 65.0f + (speed - 65.0f) * ease;
+            if (r >= 1.0f)
+                launch_ramp = false;
+        }
+
         // Hurtling steadily forward high above the vast, glittering emerald energy sea (zero roll!).
-        travel_z += dt * speed;
+        travel_z += dt * current_speed;
         const float altitude = 380.0f + sinf(elapsed * 0.35f) * 2.0f;
 
         // Smooth 1.8s launch fade-in from pure black.
@@ -491,8 +523,8 @@ int main()
                 .cam_right      = {.x = cam_right.x,   .y = cam_right.y,   .z = cam_right.z,   .w = view_w / view_h},
                 .cam_up         = {.x = cam_up.x,      .y = cam_up.y,      .z = cam_up.z,      .w = view_w},
                 .cam_forward    = {.x = cam_forward.x, .y = cam_forward.y, .z = cam_forward.z, .w = view_h},
-                .sim            = {.x = dt,            .y = elapsed,       .z = speed,         .w = particles_initialized ? 0.0f : 1.0f},
-                .params         = {.x = altitude,      .y = ultra_mix,     .z = travel_z,      .w = 0.0f},
+                .sim            = {.x = dt,            .y = elapsed,       .z = current_speed, .w = particles_initialized ? 0.0f : 1.0f},
+                .params         = {.x = altitude,      .y = ultra_mix,     .z = travel_z,      .w = float(particle_style)},
             };
             particles_initialized = true;
 

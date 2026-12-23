@@ -100,6 +100,7 @@ float3 eval_star_plane_layer(float2 xz, float cell_size, float px_x, float px_z,
             float h1 = hash31(float3(c, seed + 11.7f));
             float h2 = hash31(float3(c, seed + 29.3f));
             float h4 = hash31(float3(c, seed + 79.9f));
+            float h5 = hash31(float3(c, seed + 131.7f));
 
             // Keep stars well inside their cell so they stay crisp.
             float2 star_pos = c + float2(0.16f + h1 * 0.68f, 0.16f + h2 * 0.68f);
@@ -108,17 +109,20 @@ float3 eval_star_plane_layer(float2 xz, float cell_size, float px_x, float px_z,
                                    dot(delta, fwd_2d)   / max(px_z, 1e-4f));
             float d_px = length(d_px_v);
 
-            // Power-law brightness: most are tiny cold pinpoints, rare ones shine bright.
+            // Steep power-law brightness + randomized core/halo size so big stars are rare and varied.
             float b_norm = (h3 - (1.0f - density)) / max(density, 1e-4f);
-            float b = (0.16f + pow(b_norm, 4.2f) * 3.8f) * bright_scale;
-            float core = exp(-d_px * d_px * 3.2f);
-            float halo = exp(-d_px * 0.65f) * 0.14f * smoothstep(1.2f, 3.8f, b);
+            float b = min((0.16f + pow(b_norm, 7.5f) * 4.2f) * bright_scale, 3.2f);
+            float big_t = smoothstep(1.4f, 4.2f, b);
+            float core_k = lerp(4.8f, 2.2f, h5) * lerp(1.0f, lerp(0.95f, 0.48f, h5), big_t);
+            float halo_k = lerp(1.15f, 0.42f, h5);
+            float core = exp(-d_px * d_px * core_k);
+            float halo = exp(-d_px * halo_k) * lerp(0.08f, 0.16f, h5) * big_t;
             float cross_glint = 0.0f;
-            if (ultra > 0.001f && b > 2.4f)
+            if (ultra > 0.001f && b > 2.6f)
             {
                 cross_glint = (exp(-abs(d_px_v.x) * 1.6f) * exp(-abs(d_px_v.y) * 0.18f)
                              + exp(-abs(d_px_v.y) * 1.6f) * exp(-abs(d_px_v.x) * 0.18f))
-                             * 0.18f * smoothstep(2.4f, 4.5f, b) * ultra;
+                             * 0.18f * smoothstep(2.6f, 4.6f, b) * ultra;
             }
 
             // Restrained cold spectral tint (white, icy blue-white, pale gold, soft amber).
@@ -284,7 +288,7 @@ void eval_flat_2d_nebula(float2 sky_xz, float px_z, float t, float ultra,
 // Sparse globular & open star clusters with 24 resolved member stars (Ultra mode only).
 float3 eval_star_clusters(float2 xz, float px_x, float px_z, float2 fwd_2d, float2 right_2d, float ultra)
 {
-    float cell_size = 3800.0f;
+    float cell_size = 5800.0f;
     float alias_fade = smoothstep(px_z * 1.5f, px_z * 4.5f, cell_size);
     if (alias_fade <= 0.001f)
         return float3(0.0f, 0.0f, 0.0f);
@@ -301,27 +305,27 @@ float3 eval_star_clusters(float2 xz, float px_x, float px_z, float2 fwd_2d, floa
         for (int i = 0; i < 2; ++i)
         {
             float2 c = cell + float2(ox_start + float(i), oy_start + float(j));
-            float h_spawn = hash31(float3(c, 211.7f));
-            if (h_spawn < 0.88f)
+            float h_spawn = hash31(float3(c, 257.3f));
+            if (h_spawn < 0.91f)
                 continue;
 
             float h1 = hash31(float3(c, 31.3f));
             float h2 = hash31(float3(c, 59.1f));
             float h_type = hash31(float3(c, 101.9f));
+            float h_size = hash31(float3(c, 151.3f));
             bool globular = (h_type < 0.55f);
+            float cluster_rad = lerp(65.0f, 235.0f, h_size);
 
             float2 center = (c + float2(0.22f + h1 * 0.56f, 0.22f + h2 * 0.56f)) * cell_size;
             float2 rel_world = xz - center;
-            if (dot(rel_world, rel_world) > (220.0f * 220.0f))
+            float max_r = cluster_rad * 1.35f;
+            if (dot(rel_world, rel_world) > (max_r * max_r))
                 continue;
 
-            float2 d_core_px = float2(dot(rel_world, right_2d) / max(px_x, 1e-4f),
-                                      dot(rel_world, fwd_2d)   / max(px_z, 1e-4f));
-            float r_core_px = length(d_core_px);
-
-            // Soft unresolved cluster core glow.
+            // Subtle, world-scaled powdery core glow so clusters vary naturally and never bloom into solid orbs.
             float3 core_tint = globular ? float3(1.00f, 0.86f, 0.58f) : float3(0.58f, 0.80f, 1.00f);
-            float core_glow = exp(-r_core_px * r_core_px * 0.012f) * (globular ? 0.42f : 0.22f);
+            float r_norm = length(rel_world) / max(cluster_rad * 0.30f, 1.0f);
+            float core_glow = exp(-r_norm * r_norm) * (globular ? 0.14f : 0.08f);
             float3 cluster_col = core_tint * core_glow;
 
             // 24 resolved member stars scattered radially around the cluster core.
@@ -334,14 +338,14 @@ float3 eval_star_clusters(float2 xz, float px_x, float px_z, float2 fwd_2d, floa
                 float hb = hash31(float3(c + float2(fk * 0.83f, fk * 0.17f), 113.7f));
 
                 float ang = ha * 6.283185f;
-                float rad = (globular ? pow(hr, 1.9f) : pow(hr, 0.9f)) * 165.0f;
+                float rad = (globular ? pow(hr, 1.9f) : pow(hr, 0.9f)) * cluster_rad;
                 float2 m_offset = float2(cos(ang), sin(ang)) * rad;
                 float2 dm = rel_world - m_offset;
                 float2 dm_px = float2(dot(dm, right_2d) / max(px_x, 1e-4f),
                                       dot(dm, fwd_2d)   / max(px_z, 1e-4f));
                 float d_m = length(dm_px);
 
-                float bright = 0.28f + pow(hb, 2.8f) * 1.9f;
+                float bright = 0.16f + pow(hb, 3.4f) * 1.15f;
                 float star_pt = exp(-d_m * d_m * 3.0f);
                 float3 s_tint = globular
                     ? lerp(float3(1.00f, 0.84f, 0.54f), float3(1.00f, 0.96f, 0.86f), hb)
