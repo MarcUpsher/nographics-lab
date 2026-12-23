@@ -626,6 +626,7 @@ int main(int argc, char** argv)
     float yaw_vel = 0.0f;
     float pitch_vel = 0.0f;
     bool auto_drift = true;
+    float drift_pause = 0.0f;
     bool dragging = false;
     bool fullscreen = true;
 
@@ -655,6 +656,7 @@ int main(int argc, char** argv)
     float speed_mult = 1.0f;
     bool fold_jump_style = true; // Default: understated Gravitational-Lens Fold Jump (J toggles classic SW)
     float fold_progress = 0.0f;
+    float exit_progress = 0.0f;
 
     // One-shot random auto-jump into hyperspace (5 to 20 seconds AFTER the 2.45s launch fade).
     Rng auto_rng{.state = uint32(SDL_GetTicksNS() ^ 0x9E3779B9u) | 1u};
@@ -972,11 +974,15 @@ int main(int argc, char** argv)
         yaw_vel   *= damp;
         pitch_vel *= damp;
 
-        // Serene slow auto-drift when idle in realspace.
-        if (auto_drift && !dragging && warp_phase == WarpPhase::Realspace)
+        // Serene slow auto-drift when idle in realspace (with a calm pause after exiting hyperspace).
+        if (drift_pause > 0.0f)
+            drift_pause = fmaxf(0.0f, drift_pause - dt);
+        if (auto_drift && !dragging && warp_phase == WarpPhase::Realspace && drift_pause < 1.5f)
         {
-            yaw += dt * 0.022f;
-            pitch += sinf(elapsed * 0.07f) * dt * 0.008f;
+            const float dg = clampf((1.5f - drift_pause) / 1.5f, 0.0f, 1.0f);
+            const float ease = dg * dg * (3.0f - 2.0f * dg);
+            yaw += dt * 0.022f * ease;
+            pitch += sinf(elapsed * 0.07f) * dt * 0.008f * ease;
         }
         pitch = clampf(pitch, -1.48f, 1.48f);
 
@@ -1011,6 +1017,7 @@ int main(int argc, char** argv)
 
         float speed_ramp = 0.0f;
         float effective_speed = 10.0f;
+        float mote_mix = 0.0f;
 
         if (warp_phase == WarpPhase::Realspace)
         {
@@ -1018,28 +1025,48 @@ int main(int argc, char** argv)
             tunnel_mix = 0.0f;
             flash = 0.0f;
             fold_progress = 0.0f;
+            exit_progress = 0.0f;
         }
         else if (warp_phase == WarpPhase::Stretching)
         {
             if (fold_jump_style)
             {
-                // Real 3D Tunnel Mouth approach:
-                // The tunnel physically sits 65 units ahead in space and rushes toward you
-                // in true 1/z perspective until its walls sweep past your periphery!
-                const float p = clampf(warp_phase_time / 4.8f, 0.0f, 1.0f);
-                fold_progress = p;
-                stretch = 0.0f;
-                flash = 0.0f;
-                tunnel_mix = 1.0f;
-                tunnel_time += dt * speed_mult * 0.85f;
-                fov_kick = p * p * 10.0f;
-                shake = 0.0f;
-                effective_speed = 12.0f;
-                if (p >= 1.0f)
+                if (warp_phase_time < 1.4f)
                 {
-                    warp_phase = WarpPhase::Hyperspace;
-                    warp_phase_time = 0.0f;
+                    // Calm "course locked" pause: auto-drift stops and camera settles silently
+                    // gazing at the destination before space begins to fold.
                     fold_progress = 0.0f;
+                    exit_progress = 0.0f;
+                    stretch = 0.0f;
+                    flash = 0.0f;
+                    tunnel_mix = 0.0f;
+                    fov_kick = 0.0f;
+                    shake = 0.0f;
+                    mote_mix = 0.0f;
+                    effective_speed = 0.0f;
+                }
+                else
+                {
+                    // Brisk distortion (~1.5s) -> tiny wispy tunnel grows (~3.3s) -> motes fade in.
+                    const float p = clampf((warp_phase_time - 1.4f) / 4.8f, 0.0f, 1.0f);
+                    fold_progress = fmaxf(p, 0.002f);
+                    exit_progress = 0.0f;
+                    stretch = 0.0f;
+                    flash = 0.0f;
+                    tunnel_mix = 1.0f;
+                    tunnel_time += dt * speed_mult * 0.85f;
+                    fov_kick = p * p * 10.0f;
+                    shake = 0.0f;
+                    const float sp = clampf((p - 0.32f) / 0.68f, 0.0f, 1.0f);
+                    effective_speed = 5.5f + 10.5f * sp * sp;
+                    const float ms = clampf((p - 0.85f) / 0.15f, 0.0f, 1.0f);
+                    mote_mix = 0.35f * (ms * ms * (3.0f - 2.0f * ms));
+                    if (p >= 1.0f)
+                    {
+                        warp_phase = WarpPhase::Hyperspace;
+                        warp_phase_time = 0.0f;
+                        fold_progress = 0.0f;
+                    }
                 }
             }
             else
@@ -1047,6 +1074,7 @@ int main(int argc, char** argv)
                 // Classic Star Wars starline stretch + breach flash!
                 const float p = clampf(warp_phase_time / 1.7f, 0.0f, 1.0f);
                 fold_progress = 0.0f;
+                exit_progress = 0.0f;
                 stretch = p;
                 fov_kick = p * p * 10.0f;
                 shake = p * p * 0.006f;
@@ -1062,6 +1090,7 @@ int main(int argc, char** argv)
                     tunnel_mix = 0.0f;
                     flash = 0.0f;
                 }
+                mote_mix = tunnel_mix;
                 effective_speed = 10.0f;
                 if (p >= 1.0f)
                 {
@@ -1072,45 +1101,64 @@ int main(int argc, char** argv)
         }
         else if (warp_phase == WarpPhase::Hyperspace)
         {
-            // Smooth 3-second acceleration surge from speed 10.0 up to the preset speed!
+            // Smooth 3-second acceleration surge up to the preset speed!
             const float ramp_t = clampf(warp_phase_time / 3.0f, 0.0f, 1.0f);
             speed_ramp = ramp_t * ramp_t * (3.0f - 2.0f * ramp_t);
-            effective_speed = 10.0f + (params.speed - 10.0f) * speed_ramp;
+            const float start_spd = fold_jump_style ? 16.0f : 10.0f;
+            effective_speed = start_spd + (params.speed - start_spd) * speed_ramp;
 
             stretch = 0.0f;
             fold_progress = 0.0f;
+            exit_progress = 0.0f;
             tunnel_mix = 1.0f;
             tunnel_time += dt * speed_mult;
             flash = fold_jump_style ? 0.0f : (expf(-warp_phase_time * 3.8f) * 0.95f);
             fov_kick = 10.0f + 12.0f * speed_ramp + sinf(tunnel_time * 2.2f) * 1.2f * speed_ramp;
             shake = fold_jump_style ? 0.0f : (0.0014f + 0.0014f * speed_ramp);
+
+            // Continue fading motes smoothly from 0.35 -> 1.0 over the first 0.9s inside the tunnel.
+            const float mt = clampf(warp_phase_time / 0.9f, 0.0f, 1.0f);
+            mote_mix = fold_jump_style ? (0.35f + 0.65f * (mt * mt * (3.0f - 2.0f * mt))) : 1.0f;
         }
         else // WarpPhase::Reverting
         {
             if (fold_jump_style)
             {
-                // Smoothly fly back OUT of the 3D tunnel mouth into the new starfield.
-                const float p = clampf(warp_phase_time / 2.6f, 0.0f, 1.0f);
-                fold_progress = 1.0f - p;
+                // Forward plunge back into Realspace:
+                //   Beat 1 (0.0 -> 0.30): speed drops dramatically, motes & blur fade out.
+                //   Beat 2 (0.22 -> 1.0): a 3D Realspace portal opens ahead and expands past you.
+                const float p = clampf(warp_phase_time / 3.8f, 0.0f, 1.0f);
+                const float decel = powf(1.0f - p, 2.4f);
+                fold_progress = 0.0f;
+                exit_progress = fmaxf(p, 0.002f);
                 tunnel_mix = 1.0f;
                 stretch = 0.0f;
                 flash = 0.0f;
-                tunnel_time += dt * speed_mult * (1.0f - p);
-                speed_ramp = 1.0f - p;
-                effective_speed = 10.0f + (params.speed - 10.0f) * speed_ramp;
-                fov_kick = (1.0f - p) * 20.0f;
+                speed_ramp = decel;
+                effective_speed = 6.0f + (params.speed - 6.0f) * decel;
+                tunnel_time += dt * speed_mult * (0.18f + 0.82f * decel);
+                fov_kick = 22.0f * powf(1.0f - p, 1.8f);
                 shake = 0.0f;
-                if (p >= 1.0f)
+                const float me = clampf(1.0f - p / 0.30f, 0.0f, 1.0f);
+                mote_mix = me * me * (3.0f - 2.0f * me);
+                if (p >= 0.998f)
                 {
                     warp_phase = WarpPhase::Realspace;
                     warp_phase_time = 0.0f;
                     fold_progress = 0.0f;
+                    exit_progress = 0.0f;
+                    tunnel_mix = 0.0f;
+                    fov_kick = 0.0f;
+                    speed_ramp = 0.0f;
+                    mote_mix = 0.0f;
+                    drift_pause = 3.5f;
                 }
             }
             else
             {
                 const float p = clampf(warp_phase_time / 1.1f, 0.0f, 1.0f);
                 fold_progress = 0.0f;
+                exit_progress = 0.0f;
                 if (p < 0.25f)
                 {
                     const float b = p / 0.25f;
@@ -1129,12 +1177,14 @@ int main(int argc, char** argv)
                     flash = 0.0f;
                     effective_speed = 10.0f;
                 }
+                mote_mix = tunnel_mix;
                 fov_kick = (1.0f - p) * 20.0f;
                 shake = (1.0f - p) * 0.004f;
                 if (p >= 1.0f)
                 {
                     warp_phase = WarpPhase::Realspace;
                     warp_phase_time = 0.0f;
+                    drift_pause = 3.5f;
                 }
             }
         }
@@ -1196,7 +1246,8 @@ int main(int argc, char** argv)
             .tunnel_p0    = {.x = params.star_warp,  .y = fold_progress,     .z = params.wall_twist, .w = params.curve_amp},
             .tunnel_p1    = {.x = params.smear_z,    .y = params.warp_amp,   .z = params.dark_cut,   .w = params.brightness},
             .tunnel_p2    = {.x = params.depth_fade, .y = params.graze_soft, .z = cloud_cam_z,       .w = cloud_roll},
-            .grid_params  = {.x = grid_mix,          .y = grid_z,            .z = grid_time,         .w = 0.0f},
+            .grid_params  = {.x = grid_mix,          .y = grid_z,            .z = grid_time,         .w = exit_progress},
+            .mote_params  = {.x = mote_mix,          .y = 0.0f,              .z = 0.0f,              .w = 0.0f},
         };
 
         // Build the live HUD slider panel quads straight into mapped GPU memory.
@@ -1335,9 +1386,9 @@ int main(int argc, char** argv)
         if (warp_phase == WarpPhase::Hyperspace)
             blur_ramp = 0.25f + 0.75f * speed_ramp;
         else if (warp_phase == WarpPhase::Stretching && fold_jump_style)
-            blur_ramp = clampf((fold_progress - 0.72f) / 0.28f, 0.0f, 1.0f) * 0.25f;
+            blur_ramp = clampf((fold_progress - 0.78f) / 0.22f, 0.0f, 1.0f) * 0.25f;
         else if (warp_phase == WarpPhase::Reverting && fold_jump_style)
-            blur_ramp = clampf((fold_progress - 0.55f) / 0.45f, 0.0f, 1.0f) * 0.65f;
+            blur_ramp = powf(clampf(1.0f - exit_progress / 0.40f, 0.0f, 1.0f), 1.5f);
         else
             blur_ramp = 1.0f;
 

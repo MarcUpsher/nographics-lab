@@ -63,8 +63,9 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     float2 c = kCorners[corner];
 
     float grid_mix = root.grid_params.x;
+    float exit_p = root.grid_params.w;
     float fold = root.tunnel_p0.y;
-    float mote_vis = ((fold > 0.001f) ? smoothstep(0.18f, 0.45f, fold) : tunnel_mix) * (1.0f - grid_mix);
+    float mote_vis = root.mote_params.x * (1.0f - grid_mix);
 
     // --- Sparse foreground cosmic motes accelerating smoothly at a calmer pace than the tunnel ---
     // In Fold Jump mode, the motes awaken FIRST (~1.5s in), a full second before the tunnel!
@@ -119,8 +120,10 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     // In hyperspace, optionally let the cold 80,000-star field glimmer faintly behind the tunnel.
     // In Culture Energy Grid mode, show crisp stars across the infinite black sky ABOVE the horizon!
     float bg_stars = root.gal_forward.w;
-    float star_vis = (fold > 0.001f) ? (1.0f - smoothstep(0.75f, 1.0f, fold))
-                                     : max(1.0f - tunnel_mix, tunnel_mix * bg_stars);
+    float portal_p = (exit_p > 0.001f) ? smoothstep(0.22f, 1.0f, exit_p) : 0.0f;
+    float star_vis = (fold > 0.001f)   ? (1.0f - smoothstep(0.75f, 1.0f, fold))
+                   : (exit_p > 0.001f) ? max(smoothstep(0.0f, 0.14f, portal_p), tunnel_mix * bg_stars)
+                                       : max(1.0f - tunnel_mix, tunnel_mix * bg_stars);
     if (grid_mix > 0.01f)
     {
         float sky_mask = smoothstep(-0.01f, 0.06f, root.stars[star_idx].direction_and_size.y);
@@ -144,7 +147,7 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     float3 star_color = s.color_and_brightness.rgb;
     float beam = 1.0f;
 
-    if (beta > 0.001f && fold <= 0.001f && grid_mix <= 0.01f)
+    if (beta > 0.001f && fold <= 0.001f && exit_p <= 0.001f && grid_mix <= 0.01f)
     {
         float denom = max(1.0f + beta * vz, 0.05f);
         float gamma_inv = sqrt(max(1.0f - beta * beta, 0.01f));
@@ -180,8 +183,9 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     // Gravitational-Lens Fold Jump: gently part stars around the approaching 3D tunnel mouth!
     if (fold > 0.001f)
     {
+        float fold_ease = smoothstep(0.0f, 0.18f, fold);
         float mouth_dist = 65.0f * pow(1.0f - fold, 1.75f);
-        float ap_r = min(2.85f / max(mouth_dist, 0.6f), 4.5f);
+        float ap_r = min(2.85f / max(mouth_dist, 0.6f), 4.5f) * fold_ease;
         float2 rp = float2(rx, ry);
         float r = length(rp);
         float r_new = sqrt(r * r + ap_r * ap_r * 0.65f);
@@ -194,13 +198,22 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
 
         // Occlude stars cleanly behind the approaching 3D tunnel mouth.
         float mouth_occlude = smoothstep(ap_r * 0.78f, ap_r * 1.12f, r_new);
-        beam *= mouth_occlude;
+        beam *= lerp(1.0f, mouth_occlude, fold_ease);
 
         // Whisper-subtle periwinkle tint on lensed stars (no bright ring!).
         float ring_prox = exp(-pow((r_new - ap_r * 1.05f) / max(ap_r * 0.35f, 0.08f), 2.0f));
         float shimmer = ring_prox * sin(fold * 3.1415926f);
-        star_color = lerp(star_color, float3(0.68f, 0.84f, 1.00f), shimmer * 0.28f);
-        beam *= (1.0f + shimmer * 0.20f);
+        star_color = lerp(star_color, float3(0.68f, 0.84f, 1.00f), shimmer * 0.16f);
+        beam *= (1.0f + shimmer * 0.12f);
+    }
+
+    // Forward plunge exit: reveal crisp unwarped Realspace stars inside the expanding central portal.
+    if (exit_p > 0.001f)
+    {
+        float exit_dist = 65.0f * pow(1.0f - portal_p, 1.75f);
+        float ap_r = min(2.75f / max(exit_dist, 0.45f), 5.0f);
+        float portal_mask = smoothstep(ap_r * 1.06f, ap_r * 0.72f, length(float2(rx, ry))) * smoothstep(0.0f, 0.14f, portal_p);
+        beam *= max(portal_mask, bg_stars * (1.0f - portal_mask));
     }
 
     // Project onto Vulkan Y-down NDC (matches sky.slang exactly!).

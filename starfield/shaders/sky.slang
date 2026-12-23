@@ -683,26 +683,69 @@ float4 fragmentMain(SkyVertexOut input) : SV_Target0
         float3 tunnel = lerp(cloud_tunnel, fractal_tunnel, fractal_mix);
         tunnel *= (0.16f + 0.84f * vig);
 
+        float exit_p = root.grid_params.w;
         if (fold_in > 0.001f)
         {
-            // Real 3D tunnel mouth rushing toward you in true 1/z perspective!
-            float mouth_dist = 65.0f * pow(1.0f - fold_in, 1.75f);
-            float z_mouth = cam_z_live + mouth_dist;
-            float3 ro_m = float3(tunnel_center(cam_z_live, curve_amp), cam_z_live);
-            float3 target_m = float3(tunnel_center(cam_z_live + 15.0f, curve_amp), cam_z_live + 15.0f);
-            float3 tf = normalize(target_m - ro_m);
-            float3 wu = float3(sin(roll_live), cos(roll_live), 0.0f);
-            float3 tr = normalize(cross(tf, wu));
-            float3 tu = normalize(cross(tr, tf));
-            float3 rd_m = normalize(
-                tf * max(0.45f, 1.0f - 0.14f * rad2) +
-                tr * (rx * (1.0f + 0.24f * rad2)) +
-                tu * (ry * (1.0f + 0.24f * rad2))
-            );
-            float t_m = (rd_m.z > 0.05f) ? ((z_mouth - ro_m.z) / rd_m.z) : 1e6f;
-            float r_m = length((ro_m + rd_m * t_m).xy - tunnel_center(z_mouth, curve_amp));
-            float mouth_alpha = smoothstep(3.05f, 2.35f, r_m) * smoothstep(0.0f, 0.14f, fold_in);
-            color = lerp(realspace_sky, tunnel, mouth_alpha);
+            // Tunnel starts tiny & far away when it actually appears (fold_in = 0.32),
+            // growing smoothly wider as speed increases toward the surge.
+            float tunnel_p = smoothstep(0.32f, 1.0f, fold_in);
+            if (tunnel_p > 0.001f)
+            {
+                float mouth_dist = 95.0f * pow(1.0f - tunnel_p, 1.25f);
+                float z_mouth = cam_z_live + mouth_dist;
+                float3 ro_m = float3(tunnel_center(cam_z_live, curve_amp), cam_z_live);
+                float3 target_m = float3(tunnel_center(cam_z_live + 15.0f, curve_amp), cam_z_live + 15.0f);
+                float3 tf = normalize(target_m - ro_m);
+                float3 wu = float3(sin(roll_live), cos(roll_live), 0.0f);
+                float3 tr = normalize(cross(tf, wu));
+                float3 tu = normalize(cross(tr, tf));
+                float3 rd_m = normalize(
+                    tf * max(0.45f, 1.0f - 0.14f * rad2) +
+                    tr * (rx * (1.0f + 0.24f * rad2)) +
+                    tu * (ry * (1.0f + 0.24f * rad2))
+                );
+                float t_m = (rd_m.z > 0.05f) ? ((z_mouth - ro_m.z) / rd_m.z) : 1e6f;
+                float r_m = length((ro_m + rd_m * t_m).xy - tunnel_center(z_mouth, curve_amp));
+                float tunnel_emerge = smoothstep(0.0f, 0.22f, tunnel_p);
+                float edge_noise = (fbm3(float3(rd_m.xy * 3.2f, tunnel_p * 1.8f + cam_z_live * 0.015f)) - 0.5f) * 0.85f;
+                float mouth_alpha = smoothstep(3.55f, 1.45f, r_m + edge_noise) * tunnel_emerge;
+                color = lerp(realspace_sky, tunnel, mouth_alpha);
+            }
+            else
+            {
+                color = realspace_sky;
+            }
+        }
+        else if (exit_p > 0.001f)
+        {
+            // Forward plunge back into Realspace: portal opens ahead in the center of the tunnel
+            // and expands outward past your periphery as you fly through it.
+            float portal_p = smoothstep(0.22f, 1.0f, exit_p);
+            if (portal_p > 0.001f)
+            {
+                float exit_dist = 65.0f * pow(1.0f - portal_p, 1.75f);
+                float z_exit = cam_z_live + exit_dist;
+                float3 ro_m = float3(tunnel_center(cam_z_live, curve_amp), cam_z_live);
+                float3 target_m = float3(tunnel_center(cam_z_live + 15.0f, curve_amp), cam_z_live + 15.0f);
+                float3 tf = normalize(target_m - ro_m);
+                float3 wu = float3(sin(roll_live), cos(roll_live), 0.0f);
+                float3 tr = normalize(cross(tf, wu));
+                float3 tu = normalize(cross(tr, tf));
+                float3 rd_m = normalize(
+                    tf * max(0.45f, 1.0f - 0.14f * rad2) +
+                    tr * (rx * (1.0f + 0.24f * rad2)) +
+                    tu * (ry * (1.0f + 0.24f * rad2))
+                );
+                float t_m = (rd_m.z > 0.05f) ? ((z_exit - ro_m.z) / rd_m.z) : 1e6f;
+                float r_m = length((ro_m + rd_m * t_m).xy - tunnel_center(z_exit, curve_amp));
+                float edge_noise = (fbm3(float3(rd_m.xy * 3.2f, portal_p * 1.8f + cam_z_live * 0.015f)) - 0.5f) * 0.85f;
+                float portal_alpha = smoothstep(3.55f, 1.45f, r_m + edge_noise) * smoothstep(0.0f, 0.20f, portal_p);
+                color = lerp(tunnel, realspace_sky, portal_alpha);
+            }
+            else
+            {
+                color = tunnel;
+            }
         }
         else
         {

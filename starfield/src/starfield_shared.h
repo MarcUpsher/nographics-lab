@@ -34,10 +34,11 @@ struct StarfieldRoot
     float4 tunnel_p0;     // x = star_warp [0..1], y = fold_progress [0..1], z = wall_twist, w = curve_amp
     float4 tunnel_p1;     // x = smear_z, y = warp_amp, z = dark_cut, w = brightness
     float4 tunnel_p2;     // x = depth_fade, y = graze_soft, z = integrated_cam_z, w = integrated_roll
-    float4 grid_params;   // x = grid_mix [0..1], y = grid_z, z = grid_time, w = unused
+    float4 grid_params;   // x = grid_mix [0..1], y = grid_z, z = grid_time, w = exit_progress [0..1]
+    float4 mote_params;   // x = mote_mix [0..1], y/z/w = unused
 };
 
 #if !defined(__SLANG__)
 static_assert(sizeof(Star) == 32);
-static_assert(sizeof(StarfieldRoot) == 192);
+static_assert(sizeof(StarfieldRoot) == 208);
 #endif
