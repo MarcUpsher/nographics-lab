@@ -73,7 +73,7 @@ float fbm3(float3 p)
 }
 
 // Alias-free, sparse 2D star plane layer for the infinite overhead Realspace ceiling.
-float3 eval_star_plane_layer(float2 xz, float cell_size, float px_x, float px_z, float2 fwd_2d, float2 right_2d, float seed, float bright_scale, float density)
+float3 eval_star_plane_layer(float2 xz, float cell_size, float px_x, float px_z, float2 fwd_2d, float2 right_2d, float seed, float bright_scale, float density, float ultra)
 {
     // Filter against the true foreshortened depth footprint so stars never compress into moiré near the horizon.
     float alias_fade = smoothstep(px_z * 1.4f, px_z * 4.2f, cell_size);
@@ -113,13 +113,30 @@ float3 eval_star_plane_layer(float2 xz, float cell_size, float px_x, float px_z,
             float b = (0.16f + pow(b_norm, 4.2f) * 3.8f) * bright_scale;
             float core = exp(-d_px * d_px * 3.2f);
             float halo = exp(-d_px * 0.65f) * 0.14f * smoothstep(1.2f, 3.8f, b);
+            float cross_glint = 0.0f;
+            if (ultra > 0.001f && b > 2.4f)
+            {
+                cross_glint = (exp(-abs(d_px_v.x) * 1.6f) * exp(-abs(d_px_v.y) * 0.18f)
+                             + exp(-abs(d_px_v.y) * 1.6f) * exp(-abs(d_px_v.x) * 0.18f))
+                             * 0.18f * smoothstep(2.4f, 4.5f, b) * ultra;
+            }
 
             // Restrained cold spectral tint (white, icy blue-white, pale gold, soft amber).
             float3 col = float3(0.95f, 0.97f, 1.00f);
             if (h4 < 0.28f)      col = float3(0.68f, 0.82f, 1.00f);
             else if (h4 > 0.82f) col = float3(1.00f, 0.88f, 0.72f);
 
-            float intensity = b * (core + halo) * alias_fade;
+            // In Ultra mode, mix in vivid O-supergiants, golden K-giants, and deep crimson M-giants.
+            if (ultra > 0.001f)
+            {
+                float3 ultra_col = col;
+                if (h4 < 0.12f)      ultra_col = float3(0.50f, 0.74f, 1.00f);
+                else if (h4 > 0.92f) ultra_col = float3(1.00f, 0.34f, 0.16f);
+                else if (h4 > 0.78f) ultra_col = float3(1.00f, 0.78f, 0.42f);
+                col = lerp(col, ultra_col, ultra);
+            }
+
+            float intensity = b * (core + halo + cross_glint) * alias_fade;
             float white_mix = saturate((intensity - 0.85f) * 0.35f);
             sum += lerp(col, float3(1.0f, 1.0f, 1.0f), white_mix) * intensity;
         }
@@ -131,15 +148,212 @@ float3 eval_star_plane_layer(float2 xz, float cell_size, float px_x, float px_z,
 float3 eval_star_slab_layer(float3 ray, float travel_z, float altitude, float plane_y,
                             float pixel_angle, float2 fwd_2d, float2 right_2d,
                             float cell_size, float seed, float bright_scale, float density,
-                            float haze_k)
+                            float haze_k, float ultra)
 {
     float sky_h = plane_y - altitude;
     float t_sky = sky_h / ray.y;
     float2 sky_xz = float2(ray.x * t_sky, travel_z + ray.z * t_sky);
     float px_x = t_sky * pixel_angle;
     float px_z = px_x / max(ray.y, 0.015f);
-    float3 s = eval_star_plane_layer(sky_xz, cell_size, px_x, px_z, fwd_2d, right_2d, seed, bright_scale, density);
+    float3 s = eval_star_plane_layer(sky_xz, cell_size, px_x, px_z, fwd_2d, right_2d, seed, bright_scale, density, ultra);
     return s * exp(-t_sky * haze_k);
+}
+
+// Volumetric 3D raymarched emission & reflection nebulae (Ultra mode only).
+void eval_volumetric_nebula(float3 ray, float travel_z, float altitude, float t, float ultra,
+                            out float3 out_glow, out float out_trans)
+{
+    out_glow = float3(0.0f, 0.0f, 0.0f);
+    out_trans = 1.0f;
+
+    float horizon_mask = smoothstep(0.06f, 0.26f, ray.y);
+    if (horizon_mask <= 0.001f)
+        return;
+
+    float t0 = (760.0f - altitude) / ray.y;
+    float t1 = min((1520.0f - altitude) / ray.y, t0 + 2600.0f);
+    if (t1 <= t0)
+        return;
+
+    float dist_fade = exp(-t0 * 0.00022f);
+    if (dist_fade <= 0.005f)
+        return;
+
+    static const int kNebSteps = 28;
+    float dt_step = (t1 - t0) / float(kNebSteps);
+    float3 cam_pos = float3(0.0f, altitude, travel_z);
+
+    float3 h_alpha = float3(0.82f, 0.09f, 0.26f);
+    float3 o_iii   = float3(0.06f, 0.62f, 0.78f);
+    float3 refl_b  = float3(0.18f, 0.28f, 0.88f);
+    float3 gold_k  = float3(0.98f, 0.56f, 0.20f);
+
+    float weight_scale = horizon_mask * dist_fade * ultra;
+
+    for (int i = 0; i < kNebSteps; ++i)
+    {
+        float ts = t0 + (float(i) + 0.5f) * dt_step;
+        float3 vp = cam_pos + ray * ts;
+
+        // Macro cloud envelope leaves vast pitch-black voids between distinct nebulae.
+        float macro = noise3(vp * 0.00022f + float3(3.1f, 0.0f, 7.7f));
+        float env = smoothstep(0.62f, 0.86f, macro);
+        env *= smoothstep(0.45f, 0.78f, noise3(vp * 0.00011f + float3(41.3f, 0.0f, 19.1f)));
+        if (env <= 0.001f)
+            continue;
+
+        // Soft vertical slab fade so clouds never clip sharply at y=760 or y=1520.
+        float y_n = (vp.y - 760.0f) / 760.0f;
+        float y_env = sin(saturate(y_n) * 3.14159265f);
+
+        // Domain-warped 3D filaments for lacy ionized gas wisps.
+        float3 warp = float3(
+            noise3(vp * 0.0007f + float3(1.3f, 2.7f, 4.1f)),
+            noise3(vp * 0.0007f + float3(5.9f, 0.4f, 8.2f)),
+            noise3(vp * 0.0007f + float3(9.1f, 3.3f, 2.8f))
+        ) - 0.5f;
+        float wisp = fbm3(vp * 0.00135f + warp * 0.85f + float3(0.0f, t * 0.008f, 0.0f));
+        float gas = env * y_env * smoothstep(0.28f, 0.82f, wisp);
+
+        // Dark dust lanes absorb light from behind.
+        float dust_n = noise3(vp * 0.0011f + float3(11.4f, 6.2f, 3.9f));
+        float dust_lane = smoothstep(0.56f, 0.80f, dust_n) * env * y_env;
+        float dust_dens = dust_lane * dt_step * 0.0022f * weight_scale;
+        out_trans *= exp(-dust_dens);
+
+        // Rich multi-band ionization palette.
+        float band = noise3(vp * 0.00062f + float3(19.7f, 5.1f, 13.3f));
+        float3 neb_col = lerp(h_alpha, o_iii, smoothstep(0.32f, 0.68f, band));
+        float refl_mix = smoothstep(0.62f, 0.86f, noise3(vp * 0.00050f + float3(27.1f, 9.4f, 4.6f)));
+        neb_col = lerp(neb_col, refl_b, refl_mix * 0.65f);
+        neb_col = lerp(neb_col, gold_k, smoothstep(0.68f, 0.92f, wisp) * 0.45f);
+
+        float dens = gas * dt_step * 0.00145f * weight_scale;
+        out_glow += neb_col * dens * out_trans;
+        out_trans *= exp(-dens * 0.30f);
+
+        if (out_trans < 0.05f)
+            break;
+    }
+}
+
+// Flat 2D emission & reflection nebulae pinned directly onto the y = +760 Realspace sheet (Mode 0 Ultra).
+void eval_flat_2d_nebula(float2 sky_xz, float px_z, float t, float ultra,
+                        out float3 out_glow, out float out_trans)
+{
+    out_glow = float3(0.0f, 0.0f, 0.0f);
+    out_trans = 1.0f;
+
+    // Sparse double-gated macro envelope so flat nebulae come and go with vast dark voids between them.
+    float macro = noise3(float3(sky_xz * 0.00026f + float2(3.1f, 7.7f), 1.3f));
+    float env = smoothstep(0.54f, 0.72f, macro);
+    env *= smoothstep(0.38f, 0.62f, noise3(float3(sky_xz * 0.00012f + float2(41.3f, 19.1f), 2.9f)));
+    if (env <= 0.001f)
+        return;
+
+    // Filter fine lacy filaments smoothly against px_z so the sheet stays crisp with zero moiré.
+    float detail_vis = smoothstep(140.0f, 22.0f, px_z);
+
+    float2 warp = float2(
+        noise3(float3(sky_xz * 0.00070f + float2(1.3f, 2.7f), 4.1f)),
+        noise3(float3(sky_xz * 0.00070f + float2(5.9f, 0.4f), 8.2f))
+    ) - 0.5f;
+    float wisp_base = noise3(float3(sky_xz * 0.00095f + warp * 0.65f, 1.7f));
+    float wisp_fine = fbm3(float3(sky_xz * 0.00165f + warp * 0.90f, t * 0.004f));
+    float wisp = lerp(wisp_base, wisp_fine, detail_vis);
+    float gas = env * smoothstep(0.26f, 0.72f, wisp);
+
+    // Dark silhouetted dust lanes pinned on the 2D sheet dim stars behind them.
+    float dust_n = noise3(float3(sky_xz * 0.00115f + warp * 0.35f + float2(11.4f, 6.2f), 3.9f));
+    float dust_lane = smoothstep(0.56f, 0.80f, dust_n) * env * lerp(0.5f, 1.0f, detail_vis);
+    out_trans = exp(-dust_lane * 1.15f * ultra);
+
+    float3 h_alpha = float3(0.82f, 0.09f, 0.26f);
+    float3 o_iii   = float3(0.06f, 0.62f, 0.78f);
+    float3 refl_b  = float3(0.18f, 0.28f, 0.88f);
+    float3 gold_k  = float3(0.98f, 0.56f, 0.20f);
+
+    float band = noise3(float3(sky_xz * 0.00062f + float2(19.7f, 5.1f), 13.3f));
+    float3 neb_col = lerp(h_alpha, o_iii, smoothstep(0.32f, 0.68f, band));
+    float refl_mix = smoothstep(0.62f, 0.86f, noise3(float3(sky_xz * 0.00050f + float2(27.1f, 9.4f), 4.6f)));
+    neb_col = lerp(neb_col, refl_b, refl_mix * 0.65f);
+    neb_col = lerp(neb_col, gold_k, smoothstep(0.68f, 0.92f, wisp) * 0.45f);
+
+    out_glow = neb_col * (gas * 1.45f * ultra);
+}
+
+// Sparse globular & open star clusters with 24 resolved member stars (Ultra mode only).
+float3 eval_star_clusters(float2 xz, float px_x, float px_z, float2 fwd_2d, float2 right_2d, float ultra)
+{
+    float cell_size = 3800.0f;
+    float alias_fade = smoothstep(px_z * 1.5f, px_z * 4.5f, cell_size);
+    if (alias_fade <= 0.001f)
+        return float3(0.0f, 0.0f, 0.0f);
+
+    float2 p = xz / cell_size;
+    float2 cell = floor(p);
+    float2 f = frac(p);
+
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    float ox_start = (f.x < 0.5f) ? -1.0f : 0.0f;
+    float oy_start = (f.y < 0.5f) ? -1.0f : 0.0f;
+    for (int j = 0; j < 2; ++j)
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            float2 c = cell + float2(ox_start + float(i), oy_start + float(j));
+            float h_spawn = hash31(float3(c, 211.7f));
+            if (h_spawn < 0.88f)
+                continue;
+
+            float h1 = hash31(float3(c, 31.3f));
+            float h2 = hash31(float3(c, 59.1f));
+            float h_type = hash31(float3(c, 101.9f));
+            bool globular = (h_type < 0.55f);
+
+            float2 center = (c + float2(0.22f + h1 * 0.56f, 0.22f + h2 * 0.56f)) * cell_size;
+            float2 rel_world = xz - center;
+            if (dot(rel_world, rel_world) > (220.0f * 220.0f))
+                continue;
+
+            float2 d_core_px = float2(dot(rel_world, right_2d) / max(px_x, 1e-4f),
+                                      dot(rel_world, fwd_2d)   / max(px_z, 1e-4f));
+            float r_core_px = length(d_core_px);
+
+            // Soft unresolved cluster core glow.
+            float3 core_tint = globular ? float3(1.00f, 0.86f, 0.58f) : float3(0.58f, 0.80f, 1.00f);
+            float core_glow = exp(-r_core_px * r_core_px * 0.012f) * (globular ? 0.42f : 0.22f);
+            float3 cluster_col = core_tint * core_glow;
+
+            // 24 resolved member stars scattered radially around the cluster core.
+            static const int kMembers = 24;
+            for (int k = 0; k < kMembers; ++k)
+            {
+                float fk = float(k) + 1.0f;
+                float ha = hash31(float3(c + float2(fk * 0.37f, fk * 0.71f), 19.3f));
+                float hr = hash31(float3(c + float2(fk * 0.53f, fk * 0.29f), 67.1f));
+                float hb = hash31(float3(c + float2(fk * 0.83f, fk * 0.17f), 113.7f));
+
+                float ang = ha * 6.283185f;
+                float rad = (globular ? pow(hr, 1.9f) : pow(hr, 0.9f)) * 165.0f;
+                float2 m_offset = float2(cos(ang), sin(ang)) * rad;
+                float2 dm = rel_world - m_offset;
+                float2 dm_px = float2(dot(dm, right_2d) / max(px_x, 1e-4f),
+                                      dot(dm, fwd_2d)   / max(px_z, 1e-4f));
+                float d_m = length(dm_px);
+
+                float bright = 0.28f + pow(hb, 2.8f) * 1.9f;
+                float star_pt = exp(-d_m * d_m * 3.0f);
+                float3 s_tint = globular
+                    ? lerp(float3(1.00f, 0.84f, 0.54f), float3(1.00f, 0.96f, 0.86f), hb)
+                    : lerp(float3(0.54f, 0.78f, 1.00f), float3(0.92f, 0.97f, 1.00f), hb);
+                cluster_col += s_tint * (star_pt * bright);
+            }
+
+            sum += cluster_col * alias_fade * ultra;
+        }
+    }
+    return sum;
 }
 
 // Alias-free, sparse, soft optical glitter across the vast ocean below (zero pixellation, zero moiré).
@@ -229,10 +443,23 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
             sky_col += float3(0.0018f, 0.0038f, 0.0070f) * smoothstep(0.42f, 0.86f, dust) * dust_vis * mid_fade;
 
             // 3 sparser, staggered-height star layers for real 3D inter-star parallax.
-            float3 slab_stars = eval_star_slab_layer(ray, travel_z, altitude,  660.0f, pixel_angle, fwd_2d, right_2d, 340.0f,  1.0f, 1.40f, 0.22f, 0.00034f)
-                              + eval_star_slab_layer(ray, travel_z, altitude, 1280.0f, pixel_angle, fwd_2d, right_2d, 380.0f, 17.0f, 0.95f, 0.28f, 0.00014f)
-                              + eval_star_slab_layer(ray, travel_z, altitude, 2600.0f, pixel_angle, fwd_2d, right_2d, 560.0f, 43.0f, 0.65f, 0.28f, 0.00006f);
-            sky_col += slab_stars * star_hdr;
+            float3 slab_stars = eval_star_slab_layer(ray, travel_z, altitude,  660.0f, pixel_angle, fwd_2d, right_2d, 340.0f,  1.0f, 1.40f, 0.22f, 0.00034f, ultra)
+                              + eval_star_slab_layer(ray, travel_z, altitude, 1280.0f, pixel_angle, fwd_2d, right_2d, 380.0f, 17.0f, 0.95f, 0.28f, 0.00014f, ultra)
+                              + eval_star_slab_layer(ray, travel_z, altitude, 2600.0f, pixel_angle, fwd_2d, right_2d, 560.0f, 43.0f, 0.65f, 0.28f, 0.00006f, ultra);
+
+            if (ultra > 0.001f)
+            {
+                float3 neb_glow;
+                float neb_trans;
+                eval_volumetric_nebula(ray, travel_z, altitude, t, ultra, neb_glow, neb_trans);
+                float3 clusters = eval_star_clusters(sky_xz_mid, px_x_mid, px_z_mid, fwd_2d, right_2d, ultra);
+                sky_col += slab_stars * (star_hdr * lerp(1.0f, neb_trans, 0.50f * ultra));
+                sky_col += (neb_glow + clusters) * mid_fade;
+            }
+            else
+            {
+                sky_col += slab_stars * star_hdr;
+            }
 
             color = sky_col;
         }
@@ -253,10 +480,23 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
 
             // 3 much sparser star layers on the single 2D plane so the blackness above stays vast and uncrowded.
             float star_emerge = smoothstep(0.09f, 0.28f, ray.y);
-            float3 stars = eval_star_plane_layer(sky_xz, 440.0f, px_x, px_z, fwd_2d, right_2d,  1.0f, 1.55f, 0.22f)
-                         + eval_star_plane_layer(sky_xz, 235.0f, px_x, px_z, fwd_2d, right_2d, 17.0f, 0.95f, 0.18f)
-                         + eval_star_plane_layer(sky_xz, 125.0f, px_x, px_z, fwd_2d, right_2d, 43.0f, 0.58f, 0.15f);
-            sky_col += stars * (star_emerge * star_hdr);
+            float3 stars = eval_star_plane_layer(sky_xz, 440.0f, px_x, px_z, fwd_2d, right_2d,  1.0f, 1.55f, 0.22f, ultra)
+                         + eval_star_plane_layer(sky_xz, 235.0f, px_x, px_z, fwd_2d, right_2d, 17.0f, 0.95f, 0.18f, ultra)
+                         + eval_star_plane_layer(sky_xz, 125.0f, px_x, px_z, fwd_2d, right_2d, 43.0f, 0.58f, 0.15f, ultra);
+
+            if (ultra > 0.001f)
+            {
+                float3 neb_glow;
+                float neb_trans;
+                eval_flat_2d_nebula(sky_xz, px_z, t, ultra, neb_glow, neb_trans);
+                float3 clusters = eval_star_clusters(sky_xz, px_x, px_z, fwd_2d, right_2d, ultra);
+                sky_col += stars * (star_emerge * star_hdr * lerp(1.0f, neb_trans, 0.50f * ultra));
+                sky_col += (neb_glow + clusters) * star_emerge;
+            }
+            else
+            {
+                sky_col += stars * (star_emerge * star_hdr);
+            }
 
             float sky_haze = 1.0f - exp(-t_sky * 0.00028f);
             color = lerp(sky_col, horizon_void, sky_haze);

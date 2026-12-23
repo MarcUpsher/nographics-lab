@@ -22,7 +22,7 @@ cmake --build build
 | **Scroll / `+` / `-`** | Zoom FOV (`20°` – `110°`, default `90°`) |
 | **`[` / `]`** | Decrease / increase cruise speed (`80` – `1400`, default `440`) |
 | **`M`** | Toggle sky mode (`2D Realspace Sheet` / `3D Parallax Slab`) |
-| **`U`** | Toggle Ultra mode (HDR 5-mip bloom + volumetric 3D grid depth + 1M GPU compute particles) |
+| **`U`** | Toggle Ultra mode (HDR bloom + volumetric grid depth + 1M compute particles + rare nebulae & star clusters) |
 | **F / F11** | Toggle fullscreen |
 | **R** | Reset view, FOV (`90°`), and speed (`440`) |
 | **Esc** | Quit |
