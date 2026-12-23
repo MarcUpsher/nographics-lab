@@ -12,6 +12,7 @@ cd /home/marcupsher/Projects/nographics-lab/culture-grid
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/culture_grid
+./build/culture_grid --screensaver   # continuous auto-cycle; exits on input or SIGTERM
 ```
 
 ## Controls
@@ -20,6 +21,7 @@ cmake --build build
 | --- | --- |
 | **`H` / `Enter`** | Jump between 3D Realspace and Hyperspace (singularity breach + descent / ascent) |
 | **`T`** | Transect straight through Realspace between **Infraspace** (grid below) and **Ultraspace** (grid overhead) |
+| **`O`** | Toggle continuous auto-cycle mode (always ON in `--screensaver`) |
 | **Left-drag / WASD / Arrows** | Look around freely |
 | **Scroll / `+` / `-`** | Zoom FOV (`20°` – `110°`, default `90°`) |
 | **`[` / `]`** | Decrease / increase cruise speed (`60` – `2400`, default `1200`) |

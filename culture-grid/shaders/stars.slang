@@ -50,32 +50,98 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     float rx = vx / vz;
     float ry = vy / vz;
     float lens_vis = 1.0f;
+    float depth_boost = 1.0f;
+    float rim_prox = 0.0f;
+    float arc_stretch = 1.0f;
 
-    // Quick Culture singularity breach: part 3D stars smoothly around the growing aperture.
+    // Schwarzschild Einstein-ring gravitational lensing & frame-dragging around the forming singularity.
     if (sing_p > 0.001f)
     {
-        float ease = smoothstep(0.0f, 0.22f, sing_p);
-        float ap_r = (0.04f + pow(sing_p, 1.9f) * 3.2f) * ease;
-        float rush = pow(sing_p, 1.65f) * 1.35f;
-        float2 rp = float2(rx, ry) * (1.0f + rush);
+        const float kNucleateEnd = 0.36f;
+        float nuc_t = saturate(sing_p / kNucleateEnd);
+        float breach_p = saturate((sing_p - kNucleateEnd) / (1.0f - kNucleateEnd));
+
+        float ap_r;
+        float lens_r;
+        if (sing_p <= kNucleateEnd)
+        {
+            float nuc_e = smoothstep(0.0f, 1.0f, nuc_t);
+            ap_r = 0.16f * pow(nuc_e, 1.35f);
+            lens_r = 0.03f + 0.24f * nuc_e;
+        }
+        else
+        {
+            ap_r = 0.16f + 0.55f * breach_p * breach_p + 4.50f * pow(breach_p, 3.4f);
+            lens_r = ap_r * lerp(1.50f, 1.08f, smoothstep(0.0f, 0.75f, breach_p));
+        }
+
+        float h_depth = frac(sin(float(star_idx) * 12.9898f + 78.233f) * 43758.5453f);
+        float d_i = 18.0f + pow(h_depth, 1.35f) * 202.0f;
+        float surge = 12.0f * nuc_t * nuc_t + pow(breach_p, 1.6f) * 115.0f;
+        float vz_new = vz * d_i - surge;
+        if (vz_new <= 0.8f)
+            return out;
+        rx = (vx * d_i) / vz_new;
+        ry = (vy * d_i) / vz_new;
+        depth_boost = clamp(d_i / max(vz_new, 1.0f), 1.0f, 2.4f);
+
+        float2 rp = float2(rx, ry);
         float r = length(rp);
-        float r_new = sqrt(r * r + ap_r * ap_r * 0.85f);
-        float swirl = sin(sing_p * 3.1415926f) * 0.28f * exp(-r / max(ap_r * 1.3f, 0.14f));
+        float r_ein = 0.5f * (r + sqrt(r * r + 4.0f * lens_r * lens_r * 0.42f));
+        float r_new = max(r_ein, sqrt(r * r + ap_r * ap_r * 0.98f));
+
+        float dist_outside = max(r_new - ap_r, 0.0f);
+        rim_prox = exp(-dist_outside / max(ap_r * 0.40f, 0.065f));
+        float swirl = 0.22f * sin(sing_p * 3.14159265f) * rim_prox;
         float cs = cos(swirl), sn = sin(swirl);
         float2 rot_rp = float2(cs * rp.x - sn * rp.y, sn * rp.x + cs * rp.y);
         float scale = r_new / max(r, 1e-4f);
         rx = rot_rp.x * scale;
         ry = rot_rp.y * scale;
 
-        float occlude = smoothstep(ap_r * 0.72f, ap_r * 1.05f, r_new);
-        lens_vis = lerp(1.0f, occlude, ease);
+        float mag = 1.0f + rim_prox * 1.45f * smoothstep(0.05f, 0.28f, sing_p);
+        float occlude = smoothstep(ap_r * 0.96f, ap_r * 1.06f, r_new);
+        lens_vis = occlude * mag;
+        arc_stretch = 1.0f + rim_prox * lerp(3.6f, 6.2f, breach_p) * smoothstep(0.06f, 0.28f, sing_p);
     }
     else if (sing_p < -0.001f)
     {
+        const float kNucleateEnd = 0.36f;
         float es = -sing_p;
-        float ease = smoothstep(0.0f, 0.22f, es);
-        float ap_r = (0.08f + pow(es, 1.15f) * 3.2f) * ease;
-        lens_vis = smoothstep(ap_r * 1.15f, ap_r * 0.45f, length(float2(rx, ry))) * ease;
+        float nuc_t = saturate(es / kNucleateEnd);
+        float breach_p = saturate((es - kNucleateEnd) / (1.0f - kNucleateEnd));
+
+        float ap_r;
+        if (es <= kNucleateEnd)
+        {
+            float nuc_e = smoothstep(0.0f, 1.0f, nuc_t);
+            ap_r = 0.16f * pow(nuc_e, 1.35f);
+        }
+        else
+        {
+            ap_r = 0.16f + 0.55f * breach_p * breach_p + 4.50f * pow(breach_p, 3.4f);
+        }
+
+        float interior_vis = (es <= kNucleateEnd) ? smoothstep(0.42f, 1.0f, nuc_t) : 1.0f;
+        if (interior_vis <= 0.001f)
+            return out;
+
+        float r = length(float2(rx, ry));
+        float u_in = saturate(r / max(ap_r, 1e-4f));
+        float warp_strength = lerp(0.45f, 0.0f, smoothstep(0.15f, 0.85f, breach_p));
+        float inv_barrel = 1.0f / (1.0f + warp_strength * u_in * u_in);
+        rx *= inv_barrel;
+        ry *= inv_barrel;
+        r *= inv_barrel;
+
+        float u_w = saturate(r / max(ap_r, 1e-4f));
+        float edge_clip = smoothstep(ap_r * 1.02f, ap_r * 0.92f, r);
+        float lip_shadow = 1.0f - 0.55f * smoothstep(0.82f, 0.98f, u_w) * (1.0f - smoothstep(0.75f, 1.0f, breach_p));
+        lens_vis = interior_vis * edge_clip * lip_shadow;
+
+        float inner_rim = smoothstep(0.68f, 0.96f, u_w) * (1.0f - smoothstep(0.70f, 1.0f, breach_p));
+        arc_stretch = 1.0f + inner_rim * 2.8f;
+        rim_prox = inner_rim * 0.6f;
     }
 
     float aspect = root.cam_right.w;
@@ -86,8 +152,9 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     if (abs(ndc_x) > 1.25f || abs(ndc_y) > 1.25f)
         return out;
 
+    float depth_t = saturate((depth_boost - 1.0f) / 1.4f);
     float zoom_scale = clamp(0.577f / root.tan_half_fov, 0.85f, 2.2f);
-    float pixel_radius = clamp(s.direction_and_size.w * lerp(1.0f, zoom_scale, 0.18f), 0.95f, 24.0f);
+    float pixel_radius = clamp(s.direction_and_size.w * lerp(1.0f, zoom_scale, 0.18f) * lerp(1.0f, 1.65f, depth_t), 0.95f, 24.0f);
 
     static const float2 kCorners[6] = {
         float2(-1.0f, -1.0f),
@@ -98,13 +165,23 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
         float2(-1.0f,  1.0f),
     };
     float2 q = kCorners[corner];
-    float2 ndc_offset = q * (pixel_radius / half_vp);
+    float2 scr_rad = float2(1.0f, 0.0f);
+    float2 scr_tan = float2(0.0f, 1.0f);
+    if (arc_stretch > 1.01f)
+    {
+        float2 scr_dir = float2(rx, -ry);
+        float sl = length(scr_dir);
+        scr_rad = (sl > 1e-4f) ? (scr_dir / sl) : float2(1.0f, 0.0f);
+        scr_tan = float2(-scr_rad.y, scr_rad.x);
+    }
+    float2 px_off = scr_rad * (q.x * pixel_radius) + scr_tan * (q.y * pixel_radius * arc_stretch);
+    float2 ndc_offset = px_off / half_vp;
 
     out.position     = float4(ndc_x + ndc_offset.x, ndc_y + ndc_offset.y, 0.0f, 1.0f);
     out.offset_px    = q * pixel_radius;
     out.pixel_radius = pixel_radius;
-    out.color        = s.color_and_brightness.rgb;
-    out.brightness   = s.color_and_brightness.w * vis * lens_vis;
+    out.color        = lerp(s.color_and_brightness.rgb, float3(0.84f, 0.97f, 1.00f), rim_prox * 0.35f);
+    out.brightness   = s.color_and_brightness.w * vis * lens_vis * lerp(1.0f, 1.55f, depth_t);
     return out;
 }
 

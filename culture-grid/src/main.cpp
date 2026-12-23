@@ -14,8 +14,10 @@
 #include <SDL3/SDL.h>
 
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 using namespace gpu;
 
@@ -200,10 +202,30 @@ PSO* create_comp_pso(Device* device, const char* comp_path, const char* entry_po
     return pso;
 }
 
+volatile sig_atomic_t g_signal_quit = 0;
+
+void on_signal(int) noexcept
+{
+    g_signal_quit = 1;
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    bool screensaver_mode = false;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (strcmp(argv[i], "--screensaver") == 0)
+            screensaver_mode = true;
+    }
+
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+
+    if (screensaver_mode)
+        SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
+
     if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError()); return 1; }
 
     SDL_Window* window = SDL_CreateWindow(
@@ -221,7 +243,7 @@ int main()
     if (!device) { SDL_DestroyWindow(window); SDL_Quit(); return 1; }
 
     printf("Culture Energy Grid on %s (%u stars)\n", get_device_caps(device).device_name, kStarCount);
-    printf("Controls: H/Enter jump | T transect | Drag/WASD look | Scroll/+/- zoom | [ / ] speed | M sky | U ultra | P particles | 1-4 tier | F full | R reset | Esc quit\n");
+    printf("Controls: H/Enter jump | T transect | O auto-cycle | Drag/WASD look | Scroll/+/- zoom | [ / ] speed | M sky | U ultra | P particles | 1-4 tier | F full | R reset | Esc quit\n");
 
     PSO* grid_pso         = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       0, Format::bgra8_srgb,   "fragmentMain");
     PSO* grid_hdr_pso     = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       0, Format::rgba16_float, "fragmentMain");
@@ -304,6 +326,10 @@ int main()
     Rng auto_rng{.state = uint32(SDL_GetTicksNS() ^ 0x9E3779B9u) | 1u};
     const float auto_jump_delay = 1.8f + auto_rng.range(5.0f, 14.0f);
     bool auto_jump_pending = true;
+    bool auto_cycle = screensaver_mode;
+    float next_auto_time = auto_rng.range(22.0f, 42.0f);
+    int transects_since_realspace = 0;
+    float mouse_motion_accum = 0.0f;
 
     SDL_ShowWindow(window);
     Uint64 prev_ticks = SDL_GetTicks();
@@ -312,6 +338,9 @@ int main()
 
     while (running)
     {
+        if (g_signal_quit)
+            break;
+
         const Uint64 now_ticks = SDL_GetTicks();
         const float dt = clampf(float(now_ticks - prev_ticks) * 0.001f, 0.0f, 0.05f);
         const float elapsed = float(now_ticks - start_ticks) * 0.001f;
@@ -320,17 +349,42 @@ int main()
         SDL_Event event;
         while (SDL_PollEvent(&event))
         {
-            switch (event.type)
+            if (event.type == SDL_EVENT_QUIT)
             {
-            case SDL_EVENT_QUIT:
                 running = false;
                 break;
-            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            }
+            if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
+            {
                 native_window.extent = {
                     .x = uint32(event.window.data1 > 0 ? event.window.data1 : 1),
                     .y = uint32(event.window.data2 > 0 ? event.window.data2 : 1),
                 };
-                break;
+                continue;
+            }
+
+            if (screensaver_mode)
+            {
+                if (elapsed >= 1.5f)
+                {
+                    if (event.type == SDL_EVENT_KEY_DOWN ||
+                        event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                        event.type == SDL_EVENT_MOUSE_WHEEL)
+                    {
+                        running = false;
+                    }
+                    else if (event.type == SDL_EVENT_MOUSE_MOTION)
+                    {
+                        mouse_motion_accum += fabsf(event.motion.xrel) + fabsf(event.motion.yrel);
+                        if (mouse_motion_accum > 16.0f)
+                            running = false;
+                    }
+                }
+                continue;
+            }
+
+            switch (event.type)
+            {
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (event.button.button == SDL_BUTTON_LEFT) dragging = true;
                 break;
@@ -419,6 +473,13 @@ int main()
                         printf("Transecting through Realspace to %s...\n", in_ultraspace ? "Infraspace" : "Ultraspace");
                     }
                 }
+                else if (event.key.key == SDLK_O)
+                {
+                    auto_cycle = !auto_cycle;
+                    if (auto_cycle)
+                        next_auto_time = phase_time + auto_rng.range(22.0f, 42.0f);
+                    printf("Auto-cycle: %s\n", auto_cycle ? "ON" : "OFF");
+                }
                 else if (event.key.key == SDLK_F || event.key.key == SDLK_F11) { fullscreen = !fullscreen; SDL_SetWindowFullscreen(window, fullscreen); }
                 break;
             default:
@@ -427,12 +488,15 @@ int main()
         }
         if (!running) break;
 
-        const bool* keys = SDL_GetKeyboardState(nullptr);
-        const float key_speed = 0.90f * (fov_deg / 62.0f);
-        if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT])  yaw_vel   -= key_speed * dt * 8.0f;
-        if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) yaw_vel   += key_speed * dt * 8.0f;
-        if (keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP])    pitch_vel += key_speed * dt * 8.0f;
-        if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN])  pitch_vel -= key_speed * dt * 8.0f;
+        if (!screensaver_mode)
+        {
+            const bool* keys = SDL_GetKeyboardState(nullptr);
+            const float key_speed = 0.90f * (fov_deg / 62.0f);
+            if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT])  yaw_vel   -= key_speed * dt * 8.0f;
+            if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) yaw_vel   += key_speed * dt * 8.0f;
+            if (keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP])    pitch_vel += key_speed * dt * 8.0f;
+            if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN])  pitch_vel -= key_speed * dt * 8.0f;
+        }
 
         yaw += yaw_vel * dt;
         pitch = clampf(pitch + pitch_vel * dt, -1.25f, 1.35f);
@@ -456,6 +520,13 @@ int main()
         if (auto_jump_pending && phase == HyperPhase::Realspace && elapsed >= auto_jump_delay)
         {
             auto_jump_pending = false;
+            phase = HyperPhase::Singularity;
+            phase_time = 0.0f;
+            printf("Entering hyperspace...\n");
+        }
+        else if (auto_cycle && !auto_jump_pending && phase == HyperPhase::Realspace && phase_time >= next_auto_time)
+        {
+            in_ultraspace = false;
             phase = HyperPhase::Singularity;
             phase_time = 0.0f;
             printf("Entering hyperspace...\n");
@@ -494,52 +565,58 @@ int main()
         }
         else if (phase == HyperPhase::Singularity)
         {
-            altitude = 1150.0f;
-            sky_dist = 110.0f;
-            realspace_mix = 1.0f;
+            const float kSingDur = 1.95f;
+            const float kNucleateEnd = 0.36f;
+            singularity_p = clampf(phase_time / kSingDur, 0.0f, 1.0f);
+            pitch *= expf(-dt * 5.5f);
+            pitch_vel = 0.0f;
             particle_vis = 0.0f;
-            if (phase_time < 1.0f)
+
+            if (singularity_p <= kNucleateEnd)
             {
-                pitch *= expf(-dt * 4.0f);
-                pitch_vel = 0.0f;
-                singularity_p = 0.0f;
-                sea_reveal = 0.0f;
+                const float nuc_t = singularity_p / kNucleateEnd;
+                altitude = 1150.0f;
+                sky_dist = 110.0f;
+                realspace_mix = 1.0f;
+                sea_reveal = 0.30f * smoothstepf(0.40f, 1.0f, nuc_t);
                 current_speed = 0.0f;
+                fov_kick = -4.0f * sinf(nuc_t * kPi * 0.5f);
             }
             else
             {
-                singularity_p = clampf((phase_time - 1.0f) / 1.75f, 0.0f, 1.0f);
-                realspace_mix = 1.0f - smoothstepf(0.50f, 1.0f, singularity_p);
-                sea_reveal = 0.65f * smoothstepf(0.15f, 1.0f, singularity_p);
-                current_speed = 360.0f * powf(singularity_p, 1.35f);
-                const float early_t = clampf((singularity_p - 0.45f) / 0.55f, 0.0f, 1.0f);
-                const float early_drop = early_t * early_t;
-                altitude = 1150.0f - 170.0f * early_drop;
-                sky_dist = 110.0f + 45.0f * early_drop;
-                fov_kick = 10.0f * powf(singularity_p, 1.5f);
-                if (phase_time >= 2.75f)
-                {
-                    phase = HyperPhase::Descending;
-                    phase_time = 0.0f;
-                }
+                const float breach_p = clampf((singularity_p - kNucleateEnd) / (1.0f - kNucleateEnd), 0.0f, 1.0f);
+                realspace_mix = 1.0f - smoothstepf(0.75f, 1.0f, breach_p);
+                sea_reveal = 0.30f + 0.48f * smoothstepf(0.0f, 0.72f, breach_p);
+                current_speed = 520.0f * powf(breach_p, 1.35f);
+                const float early_drop = breach_p * breach_p;
+                altitude = 1150.0f - 190.0f * early_drop;
+                sky_dist = 110.0f + 50.0f * early_drop;
+                fov_kick = -4.0f + 18.0f * smoothstepf(0.0f, 0.85f, breach_p);
+            }
+
+            if (phase_time >= kSingDur)
+            {
+                phase = HyperPhase::Descending;
+                phase_time = 0.0f;
             }
         }
         else if (phase == HyperPhase::Descending)
         {
-            const float p = clampf(phase_time / 3.8f, 0.0f, 1.0f);
+            const float p = clampf(phase_time / 3.50f, 0.0f, 1.0f);
             const float ease = 1.0f - powf(1.0f - p, 2.2f);
-            altitude = 980.0f + (380.0f - 980.0f) * ease;
-            sky_dist = 155.0f + (380.0f - 155.0f) * ease;
+            altitude = 960.0f + (380.0f - 960.0f) * ease;
+            sky_dist = 160.0f + (380.0f - 160.0f) * ease;
             realspace_mix = 0.0f;
             singularity_p = 0.0f;
-            sea_reveal = 0.65f + 0.35f * smoothstepf(0.0f, 0.35f, p);
-            current_speed = 360.0f + (speed - 360.0f) * powf(p, 1.05f);
-            fov_kick = 10.0f * (1.0f - smoothstepf(0.0f, 0.50f, p));
-            particle_vis = smoothstepf(0.18f, 0.78f, p);
+            sea_reveal = 0.78f + 0.22f * smoothstepf(0.0f, 0.30f, p);
+            current_speed = 520.0f + (speed - 520.0f) * powf(p, 1.05f);
+            fov_kick = 14.0f * (1.0f - smoothstepf(0.0f, 0.55f, p));
+            particle_vis = smoothstepf(0.15f, 0.75f, p);
             if (p >= 1.0f)
             {
                 phase = HyperPhase::Hyperspace;
                 phase_time = 0.0f;
+                next_auto_time = auto_rng.range(22.0f, 42.0f);
             }
         }
         else if (phase == HyperPhase::Hyperspace)
@@ -551,25 +628,65 @@ int main()
             sea_reveal = 1.0f;
             current_speed = speed;
             particle_vis = 1.0f;
+
+            if (auto_cycle && phase_time >= next_auto_time)
+            {
+                if (transects_since_realspace < 1 || (transects_since_realspace == 1 && auto_rng.next_float() < 0.55f))
+                {
+                    transect_start_pitch = pitch;
+                    transect_dir = in_ultraspace ? -1.0f : 1.0f;
+                    transect_flipped = false;
+                    phase = HyperPhase::Transecting;
+                    phase_time = 0.0f;
+                    transects_since_realspace++;
+                    next_auto_time = auto_rng.range(22.0f, 42.0f);
+                    printf("Transecting through Realspace to %s...\n", in_ultraspace ? "Infraspace" : "Ultraspace");
+                }
+                else
+                {
+                    ascend_start_pitch = pitch;
+                    phase = HyperPhase::Ascending;
+                    phase_time = 0.0f;
+                    transects_since_realspace = 0;
+                    next_auto_time = auto_rng.range(8.0f, 16.0f);
+                    printf("Ascending to Realspace...\n");
+                }
+            }
         }
         else if (phase == HyperPhase::Ascending)
         {
-            const float p = clampf(phase_time / 4.4f, 0.0f, 1.0f);
+            const float p = clampf(phase_time / 3.6f, 0.0f, 1.0f);
             const float ease = p * p * (3.0f - 2.0f * p);
             const float cur_flip = in_ultraspace ? -1.0f : 1.0f;
-            const float pitch_t = smoothstepf(0.0f, 0.60f, p);
+            const float pitch_t = smoothstepf(0.0f, 0.50f, p);
             pitch = ascend_start_pitch + (0.58f * cur_flip - ascend_start_pitch) * pitch_t;
             pitch_vel = 0.0f;
 
             altitude = 380.0f + (1150.0f - 380.0f) * ease;
-            sky_dist = 380.0f + (175.0f - 380.0f) * ease;
-            sea_reveal = 1.0f - smoothstepf(0.15f, 0.65f, p);
-            particle_vis = 1.0f - smoothstepf(0.0f, 0.40f, p);
+            sky_dist = 380.0f + (155.0f - 380.0f) * ease;
+            sea_reveal = 1.0f - smoothstepf(0.18f, 0.72f, p);
+            particle_vis = 1.0f - smoothstepf(0.0f, 0.38f, p);
             current_speed = 40.0f + (speed - 40.0f) * powf(1.0f - p, 2.2f);
 
-            const float es = clampf((p - 0.25f) / 0.75f, 0.0f, 1.0f);
+            const float kNucleateEnd = 0.36f;
+            const float es = clampf((p - 0.42f) / 0.58f, 0.0f, 1.0f);
             singularity_p = (es > 0.001f) ? -es : 0.0f;
             realspace_mix = (es > 0.001f) ? 1.0f : 0.0f;
+
+            if (es > 0.001f)
+            {
+                if (es <= kNucleateEnd)
+                {
+                    const float nuc_t = es / kNucleateEnd;
+                    fov_kick = -3.5f * sinf(nuc_t * kPi * 0.5f);
+                }
+                else
+                {
+                    const float breach_p = clampf((es - kNucleateEnd) / (1.0f - kNucleateEnd), 0.0f, 1.0f);
+                    fov_kick = -3.5f * (1.0f - smoothstepf(0.0f, 0.25f, breach_p))
+                             + 10.0f * sinf(breach_p * kPi) * (1.0f - 0.25f * breach_p);
+                }
+            }
 
             if (p >= 1.0f)
             {
@@ -577,7 +694,9 @@ int main()
                 phase_time = 0.0f;
                 singularity_p = 0.0f;
                 realspace_mix = 1.0f;
+                in_ultraspace = false;
                 drift_pause = 3.5f;
+                next_auto_time = auto_rng.range(8.0f, 16.0f);
             }
         }
         else // HyperPhase::Transecting: slice continuously through the single 2D Realspace plane between Infraspace and Ultraspace!
@@ -619,6 +738,7 @@ int main()
             {
                 phase = HyperPhase::Hyperspace;
                 phase_time = 0.0f;
+                next_auto_time = auto_rng.range(22.0f, 42.0f);
             }
         }
 

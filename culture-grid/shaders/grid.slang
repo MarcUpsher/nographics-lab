@@ -533,11 +533,83 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
     float sky_dist      = max(abs(root.transition.w), 2.5f);
     float sy            = ray.y * grid_flip;
 
+    // Shared singularity geometry (nucleation -> rapid metric breach) for both entry and exit.
+    const float kNucleateEnd = 0.36f;
+    bool sing_entry = (sing_p > 0.001f);
+    bool sing_exit  = (sing_p < -0.001f);
+    float sp = abs(sing_p);
+    float r_ang = length(float2(rx, ry));
+    float ang = 0.0f;
+    float nuc_t = 0.0f;
+    float breach_p = 0.0f;
+    float ap_r = 0.0f;
+    float r_eff = r_ang;
+    float lens_r = 0.0f;
+    float3 bg_ray = ray;
+    bool eval_hyper = true;
+
+    if (sing_entry || sing_exit)
+    {
+        ang = atan2(ry, rx);
+        nuc_t = saturate(sp / kNucleateEnd);
+        breach_p = saturate((sp - kNucleateEnd) / (1.0f - kNucleateEnd));
+
+        if (sp <= kNucleateEnd)
+        {
+            float nuc_e = smoothstep(0.0f, 1.0f, nuc_t);
+            ap_r = 0.16f * pow(nuc_e, 1.35f);
+            lens_r = 0.03f + 0.24f * nuc_e;
+        }
+        else
+        {
+            ap_r = 0.16f + 0.55f * breach_p * breach_p + 4.50f * pow(breach_p, 3.4f);
+            lens_r = ap_r * lerp(1.50f, 1.08f, smoothstep(0.0f, 0.75f, breach_p));
+        }
+
+        float rim_n = fbm3(float3(cos(ang) * 2.4f, sin(ang) * 2.4f, sp * 5.2f)) - 0.5f;
+        float edge_ripple = rim_n * ap_r * lerp(0.06f, 0.035f, breach_p);
+        r_eff = r_ang + edge_ripple;
+
+        // Schwarzschild radial deflection for the exterior world.
+        float r_ein = 0.5f * (r_ang + sqrt(r_ang * r_ang + 4.0f * lens_r * lens_r * 0.42f));
+        float r_lensed = max(r_ein, sqrt(r_ang * r_ang + ap_r * ap_r * 0.98f));
+        float2 rp_lens = float2(rx, ry) * (r_lensed / max(r_ang, 1e-4f));
+        float3 lensed_ray = normalize(root.cam_forward.xyz + root.cam_right.xyz * rp_lens.x + root.cam_up.xyz * rp_lens.y);
+
+        // Curved metric throat barrel warp for the interior world.
+        float u_in = saturate(r_ang / max(ap_r, 1e-4f));
+        float warp_strength = lerp(0.55f, 0.0f, smoothstep(0.15f, 0.85f, breach_p));
+        float barrel = 1.0f + warp_strength * u_in * u_in;
+        float3 throat_ray = normalize(root.cam_forward.xyz + root.cam_right.xyz * (rx * barrel) + root.cam_up.xyz * (ry * barrel));
+
+        if (sing_entry)
+        {
+            bg_ray = lensed_ray;
+            if (r_eff < ap_r * 1.15f)
+            {
+                ray = throat_ray;
+                sy = ray.y * grid_flip;
+            }
+            eval_hyper = (r_eff <= ap_r * 1.18f);
+        }
+        else
+        {
+            // Exit: exterior is Hyperspace (lensed around the shadow), interior is Realspace (warped throat).
+            if (r_eff > ap_r * 0.85f)
+            {
+                ray = lensed_ray;
+                sy = ray.y * grid_flip;
+            }
+            bg_ray = throat_ray;
+            eval_hyper = (r_eff >= ap_r * 0.88f);
+        }
+    }
+
     // Deep pitch-black 3D Realspace backdrop (+ whisper-subtle Milky Way mist).
     float3 realspace_bg = float3(0.00015f, 0.0003f, 0.0006f);
     if (realspace_mix > 0.001f || abs(sing_p) > 0.001f)
     {
-        float mw_n = fbm3(ray * 2.4f + float3(1.1f, 0.4f, 2.7f));
+        float mw_n = fbm3(bg_ray * 2.4f + float3(1.1f, 0.4f, 2.7f));
         realspace_bg += float3(0.0016f, 0.0028f, 0.0052f) * smoothstep(0.45f, 0.85f, mw_n);
     }
     if (realspace_mix >= 0.999f && abs(sing_p) <= 0.001f)
@@ -554,15 +626,15 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
 
     // --- Overhead Realspace Sky (toggle with M: Sparse 2D Sheet vs. 3D Parallax Slab) ---
     float3 horizon_void = float3(0.0001f, 0.0010f, 0.0004f);
-    float3 color = horizon_void;
+    float3 color = eval_hyper ? horizon_void : realspace_bg;
 
-    if (sy > 0.0015f)
+    if (eval_hyper && sy > 0.0015f)
     {
         color = eval_realspace_sky(ray, sy, travel_z, altitude, sky_dist, t, ultra, pixel_angle, fwd_2d, right_2d, vol_neb_steps, horizon_void);
     }
 
     // --- Endless Glittering Emerald-Green Energy Sea (below in Infraspace, overhead in Ultraspace) ---
-    if (sy < -0.0015f)
+    if (eval_hyper && sy < -0.0015f)
     {
         float t_sea = altitude / (-sy);
         float2 xz = float2(ray.x * t_sea, travel_z + ray.z * t_sea);
@@ -627,27 +699,47 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
     }
 
     // Whisper-soft breath of emerald-black between the two infinite planes.
-    color += float3(0.015f, 0.08f, 0.04f) * exp(-abs(ray.y) * 32.0f) * 0.04f * sea_reveal;
+    if (eval_hyper)
+        color += float3(0.015f, 0.08f, 0.04f) * exp(-abs(ray.y) * 32.0f) * 0.04f * sea_reveal;
 
-    // Blend with 3D Realspace through a vague, wispy singularity aperture (zero cyan ring).
-    if (sing_p > 0.001f)
+    // Singularity breach: dark event-horizon throat + blazing photon-ring caustic + nucleation flash.
+    if (sing_entry)
     {
-        float ease = smoothstep(0.0f, 0.22f, sing_p);
-        float ap_r = (0.04f + pow(sing_p, 1.9f) * 3.2f) * ease;
-        float r_ang = length(float2(rx, ry));
-        float edge_n = (fbm3(ray * 4.2f + float3(0.0f, 0.0f, sing_p * 1.8f)) - 0.5f) * ap_r * 0.55f;
-        float sing_mask = smoothstep(ap_r * 1.45f, ap_r * 0.30f, r_ang + edge_n);
-        color = lerp(realspace_bg, color, sing_mask);
+        float interior_vis = (sing_p <= kNucleateEnd) ? smoothstep(0.42f, 1.0f, nuc_t) : 1.0f;
+        float u_in = saturate(r_eff / max(ap_r, 1e-4f));
+        float lip_shadow = 1.0f - 0.55f * smoothstep(0.84f, 0.99f, u_in) * (1.0f - smoothstep(0.75f, 1.0f, breach_p));
+        float3 inside_col = color * interior_vis * lip_shadow;
+
+        float edge_soft = max(ap_r * 0.04f, 0.004f);
+        float sing_mask = smoothstep(ap_r + edge_soft, ap_r - edge_soft, r_eff);
+        color = lerp(realspace_bg, inside_col, sing_mask);
+
+        // Nucleation pinpoint flash as the warship pinches spacetime into a singularity.
+        if (sing_p <= kNucleateEnd)
+        {
+            float pinch_env = sin(saturate(nuc_t / 0.55f) * 3.14159265f) * step(nuc_t, 0.55f);
+            float pinch_core = exp(-r_ang * r_ang / 0.00055f) * 2.2f + exp(-r_ang / 0.028f) * 0.35f;
+            color += float3(0.94f, 0.97f, 1.00f) * pinch_core * pinch_env * lerp(0.7f, 1.6f, ultra);
+        }
     }
-    else if (sing_p < -0.001f)
+    else if (sing_exit)
     {
-        float es = -sing_p;
-        float ease = smoothstep(0.0f, 0.22f, es);
-        float ap_r = (0.08f + pow(es, 1.15f) * 3.2f) * ease;
-        float r_ang = length(float2(rx, ry));
-        float edge_n = (fbm3(ray * 4.2f + float3(0.0f, 0.0f, es * 1.8f)) - 0.5f) * ap_r * 0.55f;
-        float sing_mask = smoothstep(ap_r * 1.45f, ap_r * 0.30f, r_ang + edge_n);
-        color = lerp(color, realspace_bg, sing_mask);
+        float interior_vis = (sp <= kNucleateEnd) ? smoothstep(0.42f, 1.0f, nuc_t) : 1.0f;
+        float u_in = saturate(r_eff / max(ap_r, 1e-4f));
+        float lip_shadow = 1.0f - 0.55f * smoothstep(0.84f, 0.99f, u_in) * (1.0f - smoothstep(0.75f, 1.0f, breach_p));
+        float3 inside_col = realspace_bg * interior_vis * lip_shadow;
+
+        float edge_soft = max(ap_r * 0.04f, 0.004f);
+        float sing_mask = smoothstep(ap_r + edge_soft, ap_r - edge_soft, r_eff);
+        color = lerp(color, inside_col, sing_mask);
+
+        // Nucleation pinpoint flash as the warship pinches Hyperspace open back to Realspace.
+        if (sp <= kNucleateEnd)
+        {
+            float pinch_env = sin(saturate(nuc_t / 0.55f) * 3.14159265f) * step(nuc_t, 0.55f);
+            float pinch_core = exp(-r_ang * r_ang / 0.00055f) * 2.2f + exp(-r_ang / 0.028f) * 0.35f;
+            color += float3(0.94f, 0.97f, 1.00f) * pinch_core * pinch_env * lerp(0.7f, 1.6f, ultra);
+        }
     }
     else if (realspace_mix > 0.001f)
     {
