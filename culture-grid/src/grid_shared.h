@@ -22,7 +22,7 @@ struct GridRoot
     float4 cam_forward;   // xyz = camera forward, w = viewport height in pixels
 
     float4 sim_params;    // x = travel_z, y = time_sec, z = altitude, w = fade [0..1]
-    float4 gal_up;        // x = ultra_mix [0..1], y/z = unused, w = sky_3d_slab (0 or 1)
+    float4 gal_up;        // x = ultra_mix [0..1], y = vol_grid_steps, z = vol_neb_steps, w = sky_3d_slab (0 or 1)
 };
 
 struct BloomRoot

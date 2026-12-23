@@ -24,10 +24,25 @@ namespace {
 constexpr uint32 kInitialWidth = 1280;
 constexpr uint32 kInitialHeight = 720;
 constexpr uint32 kStarCount = 60000;
-constexpr uint32 kParticleCount = 1048576; // 1M GPU compute particles (32 MB pure VRAM)
+constexpr uint32 kMaxParticleCount = 8388608; // Up to 8M GPU compute particles (256 MB pure VRAM)
 constexpr uint64 kDataHeapSize = 8 * 1024 * 1024;
 constexpr uint64 kTextureHeapSize = 160 * 1024 * 1024;
 constexpr uint32 kBloomMips = 5;
+
+struct StressTier
+{
+    const char* name;
+    uint32 particles;
+    float  grid_steps;
+    float  neb_steps;
+};
+
+constexpr StressTier kTiers[4] = {
+    {"ULTRA",     1048576u, 24.0f, 28.0f}, // 1M particles,  6.3M verts/frame
+    {"EXTREME",   2097152u, 40.0f, 44.0f}, // 2M particles, 12.6M verts/frame
+    {"OVERDRIVE", 4194304u, 56.0f, 64.0f}, // 4M particles, 25.2M verts/frame
+    {"MELTDOWN",  8388608u, 80.0f, 96.0f}, // 8M particles, 50.3M verts/frame
+};
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
@@ -193,7 +208,7 @@ int main()
     if (!device) { SDL_DestroyWindow(window); SDL_Quit(); return 1; }
 
     printf("Culture Energy Grid on %s (%u stars)\n", get_device_caps(device).device_name, kStarCount);
-    printf("Controls: Left-drag / WASD look | Scroll/+/- zoom | [ / ] speed | M sky mode | U ultra mode | F fullscreen | R reset | Esc quit\n");
+    printf("Controls: Left-drag / WASD look | Scroll/+/- zoom | [ / ] speed | M sky mode | U ultra | 1-4 stress tier | F fullscreen | R reset | Esc quit\n");
 
     PSO* grid_pso       = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       false, Format::bgra8_srgb,   "fragmentMain");
     PSO* grid_hdr_pso   = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       false, Format::rgba16_float, "fragmentMain");
@@ -236,8 +251,8 @@ int main()
     const GpuCpuRange<Star> star_mem = data_alloc.allocate<Star>(kStarCount);
     generate_upper_vault_stars(star_mem.cpu, kStarCount);
 
-    // Dedicated GPU-only VRAM buffer for 1M compute-simulated Energy Grid wake particles.
-    GpuHeap particle_heap = create_gpu_heap(device, uint64(kParticleCount) * sizeof(Particle), MemoryType::gpu_only);
+    // Dedicated GPU-only VRAM buffer for up to 8M compute-simulated Energy Grid wake particles.
+    GpuHeap particle_heap = create_gpu_heap(device, uint64(kMaxParticleCount) * sizeof(Particle), MemoryType::gpu_only);
     bool particles_initialized = false;
 
     const DeviceCaps& caps = get_device_caps(device);
@@ -256,6 +271,7 @@ int main()
     float travel_z = 0.0f;
     bool sky_3d_slab = false;
     bool ultra_mode = false;
+    int stress_tier = 0;
     float ultra_mix = 0.0f;
     bool dragging = false;
     bool fullscreen = true;
@@ -318,7 +334,25 @@ int main()
                 else if (event.key.key == SDLK_U)
                 {
                     ultra_mode = !ultra_mode;
-                    printf("Render mode: %s\n", ultra_mode ? "ULTRA (HDR Bloom + Volumetric Grid + 1M GPU Compute Particles)" : "BASE");
+                    const StressTier& tier = kTiers[stress_tier];
+                    if (ultra_mode)
+                        printf("Render mode: %s (%.1fM particles, %.1fM verts/frame, %d grid / %d neb steps)\n",
+                               tier.name, double(tier.particles) / 1e6, double(tier.particles) * 6.0 / 1e6,
+                               int(tier.grid_steps), int(tier.neb_steps));
+                    else
+                        printf("Render mode: BASE\n");
+                }
+                else if (event.key.key == SDLK_1 || event.key.key == SDLK_2 || event.key.key == SDLK_3 || event.key.key == SDLK_4)
+                {
+                    if (event.key.key == SDLK_1)      stress_tier = 0;
+                    else if (event.key.key == SDLK_2) stress_tier = 1;
+                    else if (event.key.key == SDLK_3) stress_tier = 2;
+                    else                              stress_tier = 3;
+                    ultra_mode = true;
+                    const StressTier& tier = kTiers[stress_tier];
+                    printf("Stress tier %d: %s (%.1fM particles, %.1fM verts/frame, %d grid / %d neb steps)\n",
+                           stress_tier + 1, tier.name, double(tier.particles) / 1e6, double(tier.particles) * 6.0 / 1e6,
+                           int(tier.grid_steps), int(tier.neb_steps));
                 }
                 else if (event.key.key == SDLK_F || event.key.key == SDLK_F11) { fullscreen = !fullscreen; SDL_SetWindowFullscreen(window, fullscreen); }
                 break;
@@ -384,8 +418,8 @@ int main()
             .cam_right    = {.x = cam_right.x,   .y = cam_right.y,   .z = cam_right.z,   .w = view_w / view_h},
             .cam_up       = {.x = cam_up.x,      .y = cam_up.y,      .z = cam_up.z,      .w = view_w},
             .cam_forward  = {.x = cam_forward.x, .y = cam_forward.y, .z = cam_forward.z, .w = view_h},
-            .sim_params   = {.x = travel_z,      .y = elapsed,       .z = altitude,      .w = fade},
-            .gal_up       = {.x = ultra_mix,     .y = 0.0f,          .z = 0.0f,          .w = sky_3d_slab ? 1.0f : 0.0f},
+            .sim_params   = {.x = travel_z,      .y = elapsed,                  .z = altitude,                 .w = fade},
+            .gal_up       = {.x = ultra_mix,     .y = kTiers[stress_tier].grid_steps, .z = kTiers[stress_tier].neb_steps, .w = sky_3d_slab ? 1.0f : 0.0f},
         };
 
         if (ultra_mix <= 0.001f)
@@ -446,11 +480,13 @@ int main()
                 scene_extent = frame.extent;
             }
 
-            // Dispatch GPU compute update for 1M Energy Grid wake particles in pure VRAM.
+            // Dispatch GPU compute update in pure VRAM (initializes all 8M once so tier bumps never hitch).
+            const uint32 active_particles = kTiers[stress_tier].particles;
+            const uint32 dispatch_particles = particles_initialized ? active_particles : kMaxParticleCount;
             const GpuCpuRange<ParticleRoot> p_root = frame_data.allocate_root<ParticleRoot>();
             *p_root.cpu = {
                 .particles      = reinterpret_cast<Particle*>(particle_heap.range.gpu),
-                .particle_count = kParticleCount,
+                .particle_count = dispatch_particles,
                 .tan_half_fov   = tanf(fov_deg * 0.5f * kDegToRad),
                 .cam_right      = {.x = cam_right.x,   .y = cam_right.y,   .z = cam_right.z,   .w = view_w / view_h},
                 .cam_up         = {.x = cam_up.x,      .y = cam_up.y,      .z = cam_up.z,      .w = view_w},
@@ -462,10 +498,10 @@ int main()
 
             barrier(cmd, Stage::vertex, Access::shader_read, Stage::compute, Access::shader_write);
             bind_pso(cmd, particle_cs_pso);
-            dispatch(cmd, p_root.gpu, {.x = kParticleCount / 256, .y = 1, .z = 1});
+            dispatch(cmd, p_root.gpu, {.x = dispatch_particles / 256, .y = 1, .z = 1});
             barrier(cmd, Stage::compute, Access::shader_write, Stage::vertex, Access::shader_read);
 
-            // Pass 1: HDR scene render (volumetric grid depth + 1M additive HDR sparks).
+            // Pass 1: HDR scene render (volumetric grid depth + active additive HDR sparks).
             barrier(cmd, Stage::fragment, Access::shader_read, Stage::color_output, Access::color_write);
             begin_render_pass(cmd, {
                 .colors = {{
@@ -477,7 +513,7 @@ int main()
             bind_pso(cmd, grid_hdr_pso);
             draw(cmd, root.gpu, 3);
             bind_pso(cmd, particle_gfx_pso);
-            draw(cmd, p_root.gpu, kParticleCount * 6);
+            draw(cmd, p_root.gpu, active_particles * 6);
             end_render_pass(cmd);
 
             set_texture_descriptor_heap(cmd, tex_desc_heap);

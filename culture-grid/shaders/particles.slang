@@ -166,8 +166,9 @@ ParticleVertexOut vertexMain(uint vertex_id : SV_VertexID)
     float seed         = p.vel_seed.w;
 
     float hot = pow(seed, 3.0f);
+    float count_norm = pow(1048576.0f / max(float(root.particle_count), 1.0f), 0.38f);
     float3 base_col = lerp(float3(0.08f, 0.95f, 0.48f), float3(0.88f, 1.00f, 0.94f), hot);
-    float intensity = (0.09f + hot * 0.48f) * life_alpha * height_fade * dist_fade * horizon_fade * ultra_mix;
+    float intensity = (0.09f + hot * 0.48f) * life_alpha * height_fade * dist_fade * horizon_fade * ultra_mix * count_norm;
 
     out.position = float4(ndc + offset_ndc, 0.0f, 1.0f);
     out.local_uv = q;

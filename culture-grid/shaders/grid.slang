@@ -160,7 +160,7 @@ float3 eval_star_slab_layer(float3 ray, float travel_z, float altitude, float pl
 }
 
 // Volumetric 3D raymarched emission & reflection nebulae (Ultra mode only).
-void eval_volumetric_nebula(float3 ray, float travel_z, float altitude, float t, float ultra,
+void eval_volumetric_nebula(float3 ray, float travel_z, float altitude, float t, float ultra, int neb_steps,
                             out float3 out_glow, out float out_trans)
 {
     out_glow = float3(0.0f, 0.0f, 0.0f);
@@ -179,8 +179,7 @@ void eval_volumetric_nebula(float3 ray, float travel_z, float altitude, float t,
     if (dist_fade <= 0.005f)
         return;
 
-    static const int kNebSteps = 28;
-    float dt_step = (t1 - t0) / float(kNebSteps);
+    float dt_step = (t1 - t0) / float(neb_steps);
     float3 cam_pos = float3(0.0f, altitude, travel_z);
 
     float3 h_alpha = float3(0.82f, 0.09f, 0.26f);
@@ -190,7 +189,7 @@ void eval_volumetric_nebula(float3 ray, float travel_z, float altitude, float t,
 
     float weight_scale = horizon_mask * dist_fade * ultra;
 
-    for (int i = 0; i < kNebSteps; ++i)
+    for (int i = 0; i < neb_steps; ++i)
     {
         float ts = t0 + (float(i) + 0.5f) * dt_step;
         float3 vp = cam_pos + ray * ts;
@@ -410,8 +409,10 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
     float travel_z = root.sim_params.x;
     float t        = root.sim_params.y;
     float altitude = root.sim_params.z;
-    float fade     = root.sim_params.w;
-    float ultra    = root.gal_up.x;
+    float fade          = root.sim_params.w;
+    float ultra         = root.gal_up.x;
+    int vol_grid_steps  = clamp(int(root.gal_up.y + 0.5f), 16, 96);
+    int vol_neb_steps   = clamp(int(root.gal_up.z + 0.5f), 20, 112);
 
     float pixel_angle = (2.0f * root.tan_half_fov) / max(root.cam_forward.w, 1.0f);
     float r_horiz = length(ray.xz);
@@ -451,7 +452,7 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
             {
                 float3 neb_glow;
                 float neb_trans;
-                eval_volumetric_nebula(ray, travel_z, altitude, t, ultra, neb_glow, neb_trans);
+                eval_volumetric_nebula(ray, travel_z, altitude, t, ultra, vol_neb_steps, neb_glow, neb_trans);
                 float3 clusters = eval_star_clusters(sky_xz_mid, px_x_mid, px_z_mid, fwd_2d, right_2d, ultra);
                 sky_col += slab_stars * (star_hdr * lerp(1.0f, neb_trans, 0.50f * ultra));
                 sky_col += (neb_glow + clusters) * mid_fade;
@@ -546,13 +547,12 @@ float4 fragmentMain(GridVertexOut input) : SV_Target0
         {
             float3 sub_dir = normalize(float3(ray.x * 0.78f, ray.y, ray.z * 0.78f));
             float3 vol_accum = float3(0.0f, 0.0f, 0.0f);
-            static const int kVolSteps = 24;
             float d_min = 10.0f;
             float d_max = 260.0f;
-            float d_step = (d_max - d_min) / float(kVolSteps);
+            float d_step = (d_max - d_min) / float(vol_grid_steps);
             float3 absorb_k = float3(0.022f, 0.0055f, 0.013f);
 
-            for (int v = 0; v < kVolSteps; ++v)
+            for (int v = 0; v < vol_grid_steps; ++v)
             {
                 float depth = d_min + (float(v) + 0.5f) * d_step;
                 float3 vp = float3(xz.x, 0.0f, xz.y) + sub_dir * depth;
