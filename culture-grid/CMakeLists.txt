@@ -45,6 +45,7 @@ NoGraphicsAPI_compile_slang(${part_frag}       ${part_src}  fragmentMain   fragm
 
 add_executable(culture_grid
     src/main.cpp
+    src/bsc5_stars.h
     ${shared_h}
     ${grid_src}
     ${stars_src}

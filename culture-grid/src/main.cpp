@@ -4,6 +4,7 @@
 //   - Infinite pitch-black vault above, speckled with 60,000 crisp stars
 //   - Endless organic emerald-green energy sea below, lapping with white wave crests
 
+#include "bsc5_stars.h"
 #include "grid_shared.h"
 
 #include <NoGraphicsAPI/NoGraphicsAPI.hpp>
@@ -94,6 +95,68 @@ float3 sample_spectral_color(Rng& rng)
     else if (p < 0.72f) return v3(1.00f, 0.96f, 0.89f);
     else if (p < 0.88f) return v3(1.00f, 0.86f, 0.71f);
     else                return v3(1.00f, 0.72f, 0.54f);
+}
+
+float3 bv_to_linear_rgb(float bv)
+{
+    // Ballesteros (2012) B-V -> effective temperature (K) formula.
+    const float bvc = clampf(bv, -0.4f, 2.0f);
+    const float temp = 4600.0f * (1.0f / (0.92f * bvc + 1.7f) + 1.0f / (0.92f * bvc + 0.62f));
+    const float t = temp * 0.01f;
+
+    // Tanner Helland blackbody approximation in sRGB [0..1], then linearized.
+    float r, g, b;
+    if (t <= 66.0f)
+    {
+        r = 1.0f;
+        g = clampf((99.4708025861f * logf(fmaxf(t, 1.0f)) - 161.1195681661f) / 255.0f, 0.0f, 1.0f);
+    }
+    else
+    {
+        r = clampf((329.698727446f * powf(t - 60.0f, -0.1332047592f)) / 255.0f, 0.0f, 1.0f);
+        g = clampf((288.1221695283f * powf(t - 60.0f, -0.0755148492f)) / 255.0f, 0.0f, 1.0f);
+    }
+
+    if (t >= 66.0f)
+        b = 1.0f;
+    else if (t <= 19.0f)
+        b = 0.0f;
+    else
+        b = clampf((138.5177312231f * logf(t - 10.0f) - 305.0447927307f) / 255.0f, 0.0f, 1.0f);
+
+    // Restrained naturalistic saturation blended toward crisp starlight white, linearized for HDR.
+    const float sat = 0.72f;
+    r = powf(clampf(1.0f + (r - 1.0f) * sat, 0.0f, 1.0f), 2.2f);
+    g = powf(clampf(1.0f + (g - 1.0f) * sat, 0.0f, 1.0f), 2.2f);
+    b = powf(clampf(1.0f + (b - 1.0f) * sat, 0.0f, 1.0f), 2.2f);
+    return v3(r, g, b);
+}
+
+void generate_real_catalog_stars(Star* out, float3 gal_center, float3 gal_l90, float3 gal_north)
+{
+    constexpr float kInvQ = 1.0f / 32767.0f;
+    for (uint32 i = 0; i < kBsc5StarCount; ++i)
+    {
+        const Bsc5Star& s = kBsc5Stars[i];
+        const float gx = float(s.gx) * kInvQ;
+        const float gy = float(s.gy) * kInvQ;
+        const float gz = float(s.gz) * kInvQ;
+        const float3 dir = v3_norm(v3(
+            gal_center.x * gx + gal_l90.x * gy + gal_north.x * gz,
+            gal_center.y * gx + gal_l90.y * gy + gal_north.y * gz,
+            gal_center.z * gx + gal_l90.z * gy + gal_north.z * gz));
+
+        const float vmag = float(s.vmag_c) * 0.01f;
+        const float flux = powf(2.5118864f, 1.8f - vmag);
+        const float bright = clampf(0.10f + 0.58f * powf(flux, 0.56f), 0.08f, 9.5f);
+        const float radius = clampf(0.95f + powf(bright, 0.52f) * 0.55f, 0.95f, 4.2f);
+
+        const float bv = (s.bv_m == 32767) ? 0.35f : (float(s.bv_m) * 0.001f);
+        const float3 col = bv_to_linear_rgb(bv);
+
+        out[i].direction_and_size   = {.x = dir.x, .y = dir.y, .z = dir.z, .w = radius};
+        out[i].color_and_brightness = {.x = col.x, .y = col.y, .z = col.z, .w = bright};
+    }
 }
 
 void generate_upper_vault_stars(Star* out, uint32 count)
@@ -242,8 +305,8 @@ int main(int argc, char** argv)
     Device* device = create_device({.window = &native_window, .swapchain_format = Format::bgra8_srgb}).device;
     if (!device) { SDL_DestroyWindow(window); SDL_Quit(); return 1; }
 
-    printf("Culture Energy Grid on %s (%u stars)\n", get_device_caps(device).device_name, kStarCount);
-    printf("Controls: H/Enter jump | T transect | O auto-cycle | Drag/WASD look | Scroll/+/- zoom | [ / ] speed | M sky | U ultra | P particles | 1-4 tier | F full | R reset | Esc quit\n");
+    printf("Culture Energy Grid on %s (%u procedural / %u real BSC5 stars)\n", get_device_caps(device).device_name, kStarCount, kBsc5StarCount);
+    printf("Controls: H/Enter jump | T transect | O auto-cycle | Q phase1 | Drag/WASD look | Scroll/+/- zoom | [ / ] speed | M sky | U ultra | P particles | 1-4 tier | F full | R reset | Esc quit\n");
 
     PSO* grid_pso         = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       0, Format::bgra8_srgb,   "fragmentMain");
     PSO* grid_hdr_pso     = create_pso(device, GRID_VERT_PATH,  GRID_FRAG_PATH,       0, Format::rgba16_float, "fragmentMain");
@@ -281,11 +344,26 @@ int main(int argc, char** argv)
     uint32x2 bloom_ext[kBloomMips]{};
     uint32x2 scene_extent{};
 
+    // Orthonormal Galactic basis with exact un-mirrored astronomical chirality.
+    // Looking toward l=12° with North up (+l goes left = +X) and a 32° roll around +Z so the band sweeps diagonally.
+    const float l0_rad = 12.0f * kDegToRad;
+    const float tilt_rad = 32.0f * kDegToRad;
+    const float cl0 = cosf(l0_rad), sl0 = sinf(l0_rad);
+    const float ct  = cosf(tilt_rad), st  = sinf(tilt_rad);
+    auto rot_z = [ct, st](float3 v) {
+        return v3_norm(v3(v.x * ct - v.y * st, v.x * st + v.y * ct, v.z));
+    };
+    const float3 gal_center = rot_z(v3(-sl0, 0.0f, cl0));
+    const float3 gal_l90    = rot_z(v3( cl0, 0.0f, sl0));
+    const float3 gal_north  = rot_z(v3(0.0f, 1.0f, 0.0f));
+
     GpuHeap data_heap = create_gpu_heap(device, kDataHeapSize);
     BumpAllocator data_alloc(data_heap.range);
     const GpuCpuRange<byte> frame_ranges[2] = { data_alloc.allocate(16384), data_alloc.allocate(16384) };
-    const GpuCpuRange<Star> star_mem = data_alloc.allocate<Star>(kStarCount);
-    generate_upper_vault_stars(star_mem.cpu, kStarCount);
+    const GpuCpuRange<Star> star_mem_proc = data_alloc.allocate<Star>(kStarCount);
+    generate_upper_vault_stars(star_mem_proc.cpu, kStarCount);
+    const GpuCpuRange<Star> star_mem_real = data_alloc.allocate<Star>(kBsc5StarCount);
+    generate_real_catalog_stars(star_mem_real.cpu, gal_center, gal_l90, gal_north);
 
     // Dedicated GPU-only VRAM buffer for up to 8M compute-simulated Energy Grid wake particles.
     GpuHeap particle_heap = create_gpu_heap(device, uint64(kMaxParticleCount) * sizeof(Particle), MemoryType::gpu_only);
@@ -307,6 +385,7 @@ int main(int argc, char** argv)
     float travel_z = 0.0f;
     bool sky_3d_slab = false;
     bool ultra_mode = true;
+    bool phase1_fx = false;
     int stress_tier = 0;
     int particle_style = 0;
     float ultra_mix = 1.0f;
@@ -409,6 +488,11 @@ int main(int argc, char** argv)
                 else if (event.key.key == SDLK_EQUALS || event.key.key == SDLK_KP_PLUS) target_fov_deg = clampf(target_fov_deg - 5.0f, 20.0f, 110.0f);
                 else if (event.key.key == SDLK_MINUS || event.key.key == SDLK_KP_MINUS) target_fov_deg = clampf(target_fov_deg + 5.0f, 20.0f, 110.0f);
                 else if (event.key.key == SDLK_R) { yaw = 0.0f; pitch = 0.0f; yaw_vel = 0.0f; pitch_vel = 0.0f; target_fov_deg = 90.0f; speed = 1200.0f; }
+                else if (event.key.key == SDLK_Q)
+                {
+                    phase1_fx = !phase1_fx;
+                    printf("Phase 1 effects (Real Sky + Galactic Map + Chromatic Lensing): %s\n", phase1_fx ? "ON" : "OFF");
+                }
                 else if (event.key.key == SDLK_M)
                 {
                     sky_3d_slab = !sky_3d_slab;
@@ -771,10 +855,11 @@ int main(int argc, char** argv)
         const float render_tan_half_fov = tanf(clampf(fov_deg + fov_kick, 20.0f, 125.0f) * 0.5f * kDegToRad);
         const float view_w = float(frame.extent.x);
         const float view_h = float(frame.extent.y);
+        const uint32 active_star_count = phase1_fx ? kBsc5StarCount : kStarCount;
         const GpuCpuRange<GridRoot> root = frame_data.allocate_root<GridRoot>();
         *root.cpu = {
-            .stars        = star_mem.gpu,
-            .star_count   = kStarCount,
+            .stars        = phase1_fx ? star_mem_real.gpu : star_mem_proc.gpu,
+            .star_count   = active_star_count,
             .tan_half_fov = render_tan_half_fov,
             .cam_right    = {.x = cam_right.x,   .y = cam_right.y,   .z = cam_right.z,   .w = view_w / view_h},
             .cam_up       = {.x = cam_up.x,      .y = cam_up.y,      .z = cam_up.z,      .w = view_w},
@@ -782,6 +867,9 @@ int main(int argc, char** argv)
             .sim_params   = {.x = travel_z,      .y = elapsed,                  .z = altitude,                 .w = fade},
             .gal_up       = {.x = ultra_mix,     .y = kTiers[stress_tier].grid_steps, .z = kTiers[stress_tier].neb_steps, .w = sky_3d_slab ? 1.0f : 0.0f},
             .transition   = {.x = realspace_mix, .y = singularity_p,                  .z = sea_reveal,                     .w = sky_dist * grid_flip},
+            .gal_center   = {.x = gal_center.x,  .y = gal_center.y,  .z = gal_center.z,  .w = phase1_fx ? 1.0f : 0.0f},
+            .gal_l90      = {.x = gal_l90.x,     .y = gal_l90.y,     .z = gal_l90.z,     .w = 0.0f},
+            .gal_north    = {.x = gal_north.x,   .y = gal_north.y,   .z = gal_north.z,   .w = 0.0f},
         };
 
         if (ultra_mix <= 0.001f)
@@ -799,7 +887,7 @@ int main(int argc, char** argv)
             if (realspace_mix > 0.001f)
             {
                 bind_pso(cmd, stars_pso);
-                draw(cmd, root.gpu, kStarCount * 6);
+                draw(cmd, root.gpu, active_star_count * 6);
             }
             end_render_pass(cmd);
         }
@@ -886,7 +974,7 @@ int main(int argc, char** argv)
             if (realspace_mix > 0.001f)
             {
                 bind_pso(cmd, stars_hdr_pso);
-                draw(cmd, root.gpu, kStarCount * 6);
+                draw(cmd, root.gpu, active_star_count * 6);
             }
             if (active_part_mix > 0.001f)
             {

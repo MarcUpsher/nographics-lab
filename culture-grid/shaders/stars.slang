@@ -12,6 +12,7 @@ struct StarVertexOut
     float  pixel_radius : TEXCOORD1;
     float3 color        : COLOR0;
     float  brightness   : TEXCOORD2;
+    float  chroma_px    : TEXCOORD3;
 };
 
 [shader("vertex")]
@@ -26,6 +27,7 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     out.pixel_radius = 1.0f;
     out.color        = float3(0.0f, 0.0f, 0.0f);
     out.brightness   = 0.0f;
+    out.chroma_px    = 0.0f;
 
     if (star_idx >= root.star_count)
         return out;
@@ -36,6 +38,7 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
     float realspace_mix = root.transition.x;
     float sing_p        = root.transition.y;
     float ultra         = root.gal_up.x;
+    float phase1        = root.gal_center.w;
     float fade          = (ultra > 0.001f) ? 1.0f : root.sim_params.w;
     float vis           = realspace_mix * fade;
     if (vis <= 0.001f)
@@ -174,36 +177,64 @@ StarVertexOut vertexMain(uint vertex_id : SV_VertexID)
         scr_rad = (sl > 1e-4f) ? (scr_dir / sl) : float2(1.0f, 0.0f);
         scr_tan = float2(-scr_rad.y, scr_rad.x);
     }
-    float2 px_off = scr_rad * (q.x * pixel_radius) + scr_tan * (q.y * pixel_radius * arc_stretch);
+    float chroma_px = 0.0f;
+    if (phase1 > 0.5f && rim_prox > 0.01f && abs(sing_p) > 0.001f)
+    {
+        chroma_px = rim_prox * smoothstep(0.05f, 0.25f, abs(sing_p)) * clamp(1.2f + pixel_radius * 0.55f, 1.2f, 4.2f);
+    }
+    float rad_extent = pixel_radius + chroma_px * 1.4f;
+    float2 px_off = scr_rad * (q.x * rad_extent) + scr_tan * (q.y * pixel_radius * arc_stretch);
     float2 ndc_offset = px_off / half_vp;
 
     out.position     = float4(ndc_x + ndc_offset.x, ndc_y + ndc_offset.y, 0.0f, 1.0f);
-    out.offset_px    = q * pixel_radius;
+    out.offset_px    = float2(q.x * rad_extent, q.y * pixel_radius);
     out.pixel_radius = pixel_radius;
     out.color        = lerp(s.color_and_brightness.rgb, float3(0.84f, 0.97f, 1.00f), rim_prox * 0.35f);
     out.brightness   = s.color_and_brightness.w * vis * lens_vis * lerp(1.0f, 1.55f, depth_t);
+    out.chroma_px    = chroma_px;
     return out;
+}
+
+float eval_star_profile(float r_px, float pixel_radius, float b)
+{
+    if (r_px > pixel_radius)
+        return 0.0f;
+    float core = exp(-r_px * r_px * 4.8f);
+    float halo_strength = smoothstep(1.8f, 10.0f, b);
+    float tight_halo = exp(-r_px * 0.75f) * 0.12f * halo_strength;
+    float wide_halo  = exp(-r_px * 0.24f) * 0.022f * smoothstep(8.0f, 30.0f, b);
+    float intensity = b * (core + tight_halo + wide_halo);
+    float edge_fade = 1.0f - smoothstep(pixel_radius * 0.78f, pixel_radius, r_px);
+    return intensity * edge_fade;
 }
 
 [shader("fragment")]
 float4 fragmentMain(StarVertexOut input) : SV_Target0
 {
-    float r_px = length(input.offset_px);
-    if (r_px > input.pixel_radius)
-        return float4(0.0f, 0.0f, 0.0f, 0.0f);
-
     float b = input.brightness;
-    float core = exp(-r_px * r_px * 4.8f);
-    float halo_strength = smoothstep(1.8f, 10.0f, b);
-    float tight_halo = exp(-r_px * 0.75f) * 0.12f * halo_strength;
-    float wide_halo  = exp(-r_px * 0.24f) * 0.022f * smoothstep(8.0f, 30.0f, b);
+    float3 star_rgb;
+    if (input.chroma_px <= 0.01f)
+    {
+        float r_px = length(input.offset_px);
+        if (r_px > input.pixel_radius)
+            return float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    float intensity = b * (core + tight_halo + wide_halo);
-    float edge_fade = 1.0f - smoothstep(input.pixel_radius * 0.78f, input.pixel_radius, r_px);
-    intensity *= edge_fade;
+        float intensity = eval_star_profile(r_px, input.pixel_radius, b);
+        float white_mix = saturate((intensity - 0.85f) * 0.32f);
+        star_rgb = lerp(input.color, float3(1.0f, 1.0f, 1.0f), white_mix) * intensity;
+    }
+    else
+    {
+        float i_r = eval_star_profile(length(input.offset_px + float2(-input.chroma_px, 0.0f)), input.pixel_radius, b);
+        float i_g = eval_star_profile(length(input.offset_px), input.pixel_radius, b);
+        float i_b = eval_star_profile(length(input.offset_px + float2( input.chroma_px, 0.0f)), input.pixel_radius, b);
+        float3 i_rgb = float3(i_r, i_g, i_b);
+        if (max(i_rgb.r, max(i_rgb.g, i_rgb.b)) <= 1e-5f)
+            return float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    float white_mix = saturate((intensity - 0.85f) * 0.32f);
-    float3 star_rgb = lerp(input.color, float3(1.0f, 1.0f, 1.0f), white_mix) * intensity;
+        float3 white_mix = saturate((i_rgb - 0.85f) * 0.32f);
+        star_rgb = lerp(input.color, float3(1.0f, 1.0f, 1.0f), white_mix) * i_rgb;
+    }
     star_rgb = star_rgb / (1.0f + star_rgb * 0.28f);
     return float4(star_rgb, 1.0f);
 }

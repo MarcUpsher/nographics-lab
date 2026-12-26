@@ -24,6 +24,9 @@ struct GridRoot
     float4 sim_params;    // x = travel_z, y = time_sec, z = altitude, w = fade [0..1]
     float4 gal_up;        // x = ultra_mix [0..1], y = vol_grid_steps, z = vol_neb_steps, w = sky_3d_slab (0 or 1)
     float4 transition;    // x = realspace_mix [0..1], y = singularity_p (>0 entry, <0 exit), z = sea_reveal [0..1], w = signed sky_dist (<0 = Ultraspace)
+    float4 gal_center;    // xyz = Galactic Center (l=0,b=0) in world space, w = phase1_fx (0.0 or 1.0)
+    float4 gal_l90;       // xyz = Galactic l=90° (b=0) in world space,      w = reserved (0)
+    float4 gal_north;     // xyz = North Galactic Pole (b=+90°) in world,    w = reserved (0)
 };
 
 struct BloomRoot
@@ -60,7 +63,7 @@ struct ParticleRoot
 
 #if !defined(__SLANG__)
 static_assert(sizeof(Star) == 32);
-static_assert(sizeof(GridRoot) == 112);
+static_assert(sizeof(GridRoot) == 160);
 static_assert(sizeof(BloomRoot) == 32);
 static_assert(sizeof(Particle) == 32);
 static_assert(sizeof(ParticleRoot) == 96);
